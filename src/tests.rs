@@ -35,6 +35,73 @@ fn user_gets_complete_bounded_window_coverage() {
     }
 }
 
+fn wait_until(condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not reached"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Order in which waiting scans `(name, windows left)` get the one turn,
+/// arriving in the given order after a running window took it.
+fn turn_order(waiting: &[(&'static str, usize)]) -> Vec<&'static str> {
+    let turns = turns::Turns::new(1);
+    let order = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let running = turns.take(1, || false).unwrap();
+        for (i, &(name, left)) in waiting.iter().enumerate() {
+            let (turns, order) = (&turns, &order);
+            scope.spawn(move || {
+                let _turn = turns.take(left, || false).unwrap();
+                order.lock().unwrap().push(name);
+            });
+            wait_until(|| turns.snapshot() == (0, i + 1));
+        }
+        drop(running);
+    });
+    order.into_inner().unwrap()
+}
+
+#[test]
+fn user_gets_the_next_worker_turn_for_the_scan_with_fewest_windows_left() {
+    // Given scans waiting for a busy worker, when its window ends, then the scan
+    // with the fewest windows left goes next, and equal ones go in arrival order.
+    assert_eq!(
+        turn_order(&[("long", 5), ("short", 1), ("medium", 2)]),
+        ["short", "medium", "long"]
+    );
+    assert_eq!(
+        turn_order(&[("first", 2), ("second", 2)]),
+        ["first", "second"]
+    );
+}
+
+#[test]
+fn user_gets_a_cancelled_wait_without_holding_a_worker_turn() {
+    // Given a scan waiting for the only turn,
+    let turns = turns::Turns::new(1);
+    let cancel = Cancellation::default();
+    std::thread::scope(|scope| {
+        let running = turns.take(1, || false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (turns, cancel) = (&turns, &cancel);
+        scope.spawn(move || {
+            tx.send(turns.take(1, || cancel.check().is_err()).is_none())
+                .unwrap()
+        });
+        wait_until(|| turns.snapshot() == (0, 1));
+        cancel.cancel();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        assert_eq!(turns.snapshot(), (0, 0));
+        drop(running);
+    });
+    assert_eq!(turns.snapshot(), (1, 0));
+}
+
 #[test]
 fn user_gets_original_cause_in_tokenizer_error_chain() {
     use std::error::Error as _;
@@ -646,6 +713,42 @@ fn user_gets_busy_and_input_limits_without_losing_admission() {
         })
     ));
     assert!(session.scan("", 0.8, &Cancellation::default()).is_ok());
+}
+
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn user_gets_a_short_scan_before_the_rest_of_a_long_one() {
+    let model = model(1);
+    let cancel = Cancellation::default();
+    let long_text = "Alice wrote to alice@example.org about the meeting. ".repeat(150);
+    std::thread::scope(|scope| {
+        let gate = model.0.turns.take(1, || false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (model, cancel) = (&model, &cancel);
+        for (i, text) in [long_text.as_str(), "Contact alice@example.com."]
+            .into_iter()
+            .enumerate()
+        {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let scan = model.session(0).unwrap().scan(text, 0.8, cancel);
+                tx.send((i, scan)).unwrap();
+            });
+            wait_until(|| model.0.turns.snapshot().1 == i + 1);
+        }
+        drop(gate);
+        let (first, short) = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        cancel.cancel();
+        let (second, _) = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!((first, second), (1, 0));
+        assert!(
+            short
+                .unwrap()
+                .spans
+                .iter()
+                .any(|s| s.category == Category::Email)
+        );
+    });
 }
 
 #[test]
