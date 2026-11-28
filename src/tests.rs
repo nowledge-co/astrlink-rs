@@ -103,6 +103,30 @@ fn user_gets_a_cancelled_wait_without_holding_a_worker_turn() {
 }
 
 #[test]
+fn user_gets_every_worker_for_a_lone_window_and_one_otherwise() {
+    let turns = turns::Turns::new(3);
+    // Given an idle model, when a scan's only window starts, then it splits
+    // over every worker until it ends.
+    let lone = turns.take(1, || false).unwrap();
+    assert!(lone.split());
+    assert_eq!(turns.snapshot(), (0, 0));
+    drop(lone);
+    assert_eq!(turns.snapshot(), (3, 0));
+    // Given an idle model, when a scan with several windows starts one, then
+    // that window takes one worker and leaves the rest to its other windows,
+    let first = turns.take(2, || false).unwrap();
+    assert!(!first.split());
+    assert_eq!(turns.snapshot(), (2, 0));
+    // and a later single window beside it takes one worker too.
+    let beside = turns.take(1, || false).unwrap();
+    assert!(!beside.split());
+    assert_eq!(turns.snapshot(), (1, 0));
+    // A model with one worker never splits.
+    let single = turns::Turns::new(1);
+    assert!(!single.take(1, || false).unwrap().split());
+}
+
+#[test]
 fn user_gets_original_cause_in_tokenizer_error_chain() {
     use std::error::Error as _;
 
@@ -506,8 +530,9 @@ fn model(workers: usize) -> Model {
 #[test]
 #[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
 fn user_gets_predictions_qualified_against_independent_onnx_runtime() {
-    // Given synthetic ORT fixtures, when executing Rust, then offsets and logits agree.
-    let model = model(1);
+    // Given synthetic ORT fixtures, when executing Rust, then offsets and logits
+    // agree, whether a window splits over workers or not.
+    let model = model(3);
     let oracle: Oracle = serde_json::from_str(include_str!("../testdata/oracle.json")).unwrap();
     assert!(
         !oracle.cases.is_empty(),
@@ -535,7 +560,23 @@ fn user_gets_predictions_qualified_against_independent_onnx_runtime() {
             .chain(case.ids)
             .chain(std::iter::once(2))
             .collect();
-        let actual = model.0.net.logits(&ids, &AtomicBool::new(false)).unwrap();
+        let actual = model
+            .0
+            .pool
+            .install(|| model.0.net.logits(&ids, &AtomicBool::new(false), true))
+            .unwrap();
+        let unsplit = model
+            .0
+            .net
+            .logits(&ids, &AtomicBool::new(false), false)
+            .unwrap();
+        assert!(
+            actual
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(unsplit.iter().map(|x| x.to_bits())),
+            "a split window must compute the same bits"
+        );
         assert_eq!(actual.len(), case.logits.len() * 21);
         for (actual, expected) in actual.chunks_exact(21).zip(&case.logits) {
             assert_eq!(expected.len(), 21);
@@ -547,7 +588,8 @@ fn user_gets_predictions_qualified_against_independent_onnx_runtime() {
             let argmax = |row: &[f32]| {
                 row.iter()
                     .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .rev()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
                     .unwrap()
                     .0
             };

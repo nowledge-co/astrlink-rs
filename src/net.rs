@@ -4,10 +4,12 @@
 //! (<https://github.com/yetone/magpie>), distributed under the MIT license.
 //! Erf and softmax arithmetic also adapt ONNX Runtime MLAS (Microsoft, MIT).
 //! Integer products widen before multiplication; all inference buffers belong
-//! to the call. Window-level scheduling is the caller's responsibility.
+//! to the call. Worker count must not change the reduction order.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use rayon::prelude::*;
 
 use crate::Error;
 use crate::onnx::Tensor;
@@ -173,7 +175,18 @@ impl Net {
     }
 
     /// Returns row-major [ids.len(), 21] logits for one unpadded window.
-    pub(crate) fn logits(&self, ids: &[u32], cancelled: &AtomicBool) -> Result<Vec<f32>, Error> {
+    ///
+    /// With `split`, call this inside the model's pool: nested parallel work
+    /// otherwise runs on rayon's global pool and escapes the model's worker
+    /// budget. Only a window that holds every worker may split. A worker that
+    /// waits for split work runs other queued jobs meanwhile, so a split window
+    /// beside other windows could resume only after a whole other window.
+    pub(crate) fn logits(
+        &self,
+        ids: &[u32],
+        cancelled: &AtomicBool,
+        split: bool,
+    ) -> Result<Vec<f32>, Error> {
         check_cancelled(cancelled)?;
         if ids.len() > MAX_POSITIONS {
             return Err(Error::Model("a network window exceeds 512 tokens".into()));
@@ -203,28 +216,33 @@ impl Net {
         for layer in &self.layers {
             check_cancelled(cancelled)?;
             let mut attended = {
-                let mut qkv = layer.qkv.matmul(&x)?;
+                let mut qkv = layer.qkv.matmul(&x, split)?;
                 add_bias(&mut qkv, &layer.qkv_bias);
-                let context = attention(&qkv, rows);
-                layer.attention_out.matmul(&context)?
+                let context = attention(&qkv, rows, split);
+                layer.attention_out.matmul(&context, split)?
             };
             layer
                 .attention_norm
                 .skip(&mut attended, &x, &layer.attention_bias);
-            let mut hidden = layer.up.matmul(&attended)?;
-            for row in hidden.chunks_exact_mut(INTERMEDIATE) {
+            let mut hidden = layer.up.matmul(&attended, split)?;
+            let activate = |row: &mut [f32]| {
                 for (c, value) in row.iter_mut().enumerate() {
                     *value = gelu(*value + layer.up_bias[c]) * layer.smooth[c];
                 }
+            };
+            if split {
+                hidden.par_chunks_mut(INTERMEDIATE).for_each(activate);
+            } else {
+                hidden.chunks_mut(INTERMEDIATE).for_each(activate);
             }
-            let mut out = layer.down.matmul(&hidden)?;
+            let mut out = layer.down.matmul(&hidden, split)?;
             layer
                 .output_norm
                 .skip(&mut out, &attended, &layer.down_bias);
             x = out;
         }
         check_cancelled(cancelled)?;
-        let mut out = self.classifier.matmul(&x)?;
+        let mut out = self.classifier.matmul(&x, split)?;
         add_bias(&mut out, &self.classifier_bias);
         ensure_finite(&out, "classifier output")?;
         check_cancelled(cancelled)?;
@@ -378,14 +396,11 @@ impl QuantizedMatrix {
         })
     }
 
-    fn matmul(&self, x: &[f32]) -> Result<Vec<f32>, Error> {
+    fn matmul(&self, x: &[f32], split: bool) -> Result<Vec<f32>, Error> {
         let (quantized, scale, zero_point) = quantize(x)?;
         let rows = x.len() / self.input;
         let mut out = vec![0.0; rows * self.output];
-        for (row, result) in quantized
-            .chunks_exact(self.input)
-            .zip(out.chunks_exact_mut(self.output))
-        {
+        let multiply = |(row, result): (&[u8], &mut [f32])| {
             let sum: i32 = row.iter().map(|&v| i32::from(v)).sum();
             for (c, column) in self.weights.chunks_exact(self.input).enumerate() {
                 let weight_zp = self.zero_points[c];
@@ -396,6 +411,17 @@ impl QuantizedMatrix {
                     + self.input as i32 * zero_point * weight_zp;
                 result[c] = value as f32 * (scale * self.scales[c]);
             }
+        };
+        if split {
+            quantized
+                .par_chunks_exact(self.input)
+                .zip(out.par_chunks_exact_mut(self.output))
+                .for_each(multiply);
+        } else {
+            quantized
+                .chunks_exact(self.input)
+                .zip(out.chunks_exact_mut(self.output))
+                .for_each(multiply);
         }
         Ok(out)
     }
@@ -474,61 +500,73 @@ fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + mlas_erf(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 
-fn attention(qkv: &[f32], tokens: usize) -> Vec<f32> {
+fn attention(qkv: &[f32], tokens: usize, split: bool) -> Vec<f32> {
     let scale = (1.0 / (HEAD_DIM as f64).sqrt()) as f32;
-    let mut context = vec![0.0; tokens * HIDDEN];
-    // Transposed keys let the score loop traverse contiguous data. Heads are
-    // evaluated serially; the caller can run independent windows in its pool.
-    let mut keys = vec![0.0; HEAD_DIM * tokens];
-    let mut values = vec![0.0; tokens * HEAD_DIM];
-    let mut probabilities = vec![0.0; tokens];
-    for head in 0..HEADS {
-        for (token, row) in qkv.chunks_exact(3 * HIDDEN).enumerate() {
+    let mut keys = vec![0.0; HIDDEN * tokens];
+    let mut values = vec![0.0; HIDDEN * tokens];
+    for (t, row) in qkv.chunks_exact(3 * HIDDEN).enumerate() {
+        for h in 0..HEADS {
+            let base = h * HEAD_DIM;
             for c in 0..HEAD_DIM {
-                keys[c * tokens + token] = row[HIDDEN + head * HEAD_DIM + c];
+                keys[(base + c) * tokens + t] = row[HIDDEN + base + c];
             }
-            values[token * HEAD_DIM..(token + 1) * HEAD_DIM].copy_from_slice(
-                &row[2 * HIDDEN + head * HEAD_DIM..2 * HIDDEN + (head + 1) * HEAD_DIM],
-            );
+            let start = base * tokens + t * HEAD_DIM;
+            values[start..start + HEAD_DIM]
+                .copy_from_slice(&row[2 * HIDDEN + base..2 * HIDDEN + base + HEAD_DIM]);
         }
-        for (token, row) in qkv.chunks_exact(3 * HIDDEN).enumerate() {
-            probabilities.fill(0.0);
-            let query = &row[head * HEAD_DIM..(head + 1) * HEAD_DIM];
-            for (&q, key_row) in query.iter().zip(keys.chunks_exact(tokens)) {
-                for (score, &k) in probabilities.iter_mut().zip(key_row) {
-                    *score = q.mul_add(k, *score);
-                }
-            }
-            for score in &mut probabilities {
-                *score *= scale;
-            }
-            let max = probabilities
-                .iter()
-                .copied()
-                .fold(f32::NEG_INFINITY, f32::max);
-            // Preserve the reference's 16-lane reduction order without SIMD
-            // intrinsics. Serial summation can change the next quantized bin.
-            let mut sums = [0.0_f32; 16];
-            for (i, score) in probabilities.iter_mut().enumerate() {
-                *score = mlas_exp(*score - max);
-                sums[i % 16] += *score;
-            }
-            for i in 0..8 {
-                sums[i] += sums[i + 8];
-            }
-            let sum = ((sums[0] + sums[1]) + (sums[2] + sums[3]))
-                + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
-            let inverse = 1.0 / sum;
-            let out = &mut context
-                [token * HIDDEN + head * HEAD_DIM..token * HIDDEN + (head + 1) * HEAD_DIM];
-            for (&probability, value_row) in probabilities.iter().zip(values.chunks_exact(HEAD_DIM))
-            {
-                let probability = probability * inverse;
-                for (value, &v) in out.iter_mut().zip(value_row) {
-                    *value = probability.mul_add(v, *value);
-                }
+    }
+    let mut context = vec![0.0; tokens * HIDDEN];
+    let attend = |probabilities: &mut Vec<f32>, (i, out): (usize, &mut [f32])| {
+        let h = i % HEADS;
+        let query = (i / HEADS) * 3 * HIDDEN + h * HEAD_DIM;
+        let query = &qkv[query..query + HEAD_DIM];
+        let range = h * tokens * HEAD_DIM..(h + 1) * tokens * HEAD_DIM;
+        let keys = &keys[range.clone()];
+        let values = &values[range];
+        probabilities.fill(0.0);
+        for (&q, key_row) in query.iter().zip(keys.chunks_exact(tokens)) {
+            for (score, &k) in probabilities.iter_mut().zip(key_row) {
+                *score = q.mul_add(k, *score);
             }
         }
+        for score in probabilities.iter_mut() {
+            *score *= scale;
+        }
+        let max = probabilities
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        // Preserve the reference's 16-lane reduction order without SIMD
+        // intrinsics. Serial summation can change the next quantized bin.
+        let mut sums = [0.0_f32; 16];
+        for (i, score) in probabilities.iter_mut().enumerate() {
+            *score = mlas_exp(*score - max);
+            sums[i % 16] += *score;
+        }
+        for i in 0..8 {
+            sums[i] += sums[i + 8];
+        }
+        let sum = ((sums[0] + sums[1]) + (sums[2] + sums[3]))
+            + ((sums[4] + sums[5]) + (sums[6] + sums[7]));
+        let inverse = 1.0 / sum;
+        for (&probability, value_row) in probabilities.iter().zip(values.chunks_exact(HEAD_DIM)) {
+            let probability = probability * inverse;
+            for (value, &v) in out.iter_mut().zip(value_row) {
+                *value = probability.mul_add(v, *value);
+            }
+        }
+    };
+    if split {
+        context
+            .par_chunks_exact_mut(HEAD_DIM)
+            .enumerate()
+            .for_each_init(|| vec![0.0; tokens], attend);
+    } else {
+        let mut probabilities = vec![0.0; tokens];
+        context
+            .chunks_exact_mut(HEAD_DIM)
+            .enumerate()
+            .for_each(|item| attend(&mut probabilities, item));
     }
     context
 }

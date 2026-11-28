@@ -7,6 +7,7 @@ use std::time::Duration;
 const STOP_CHECK: Duration = Duration::from_millis(20);
 
 pub(crate) struct Turns {
+    count: usize,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -20,11 +21,13 @@ struct State {
 /// Held turns. Dropping them, including during unwinding, returns them.
 pub(crate) struct Turn<'a> {
     turns: &'a Turns,
+    held: usize,
 }
 
 impl Turns {
     pub(crate) fn new(count: usize) -> Self {
         Self {
+            count,
             state: Mutex::new(State {
                 free: count,
                 arrivals: 0,
@@ -49,11 +52,13 @@ impl Turns {
             }
             if state.free > 0 && state.waiting.first() == Some(&key) {
                 state.waiting.remove(&key);
-                state.free -= 1;
+                let lone = left == 1 && state.free == self.count && state.waiting.is_empty();
+                let held = if lone { self.count } else { 1 };
+                state.free -= held;
                 drop(state);
                 // The next waiting scan may find another free turn.
                 self.changed.notify_all();
-                return Some(Turn { turns: self });
+                return Some(Turn { turns: self, held });
             }
             state = self
                 .changed
@@ -74,9 +79,17 @@ impl Turns {
     }
 }
 
+impl Turn<'_> {
+    /// Whether the window may split over the pool: only when it holds every
+    /// worker, and there is more than one.
+    pub(crate) fn split(&self) -> bool {
+        self.held > 1
+    }
+}
+
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        self.turns.lock().free += 1;
+        self.turns.lock().free += self.held;
         self.turns.changed.notify_all();
     }
 }

@@ -229,12 +229,13 @@ fn compute(
             };
             left -= 1;
             let (failure, failed) = (&failure, &failed);
+            let split = turn.split();
             scope.spawn(move |_| {
                 let _running = Running {
                     _turn: turn,
                     failed,
                 };
-                match window(inner, key, cancel) {
+                match window(inner, key, cancel, split) {
                     Ok(predictions) => {
                         *slot = Some(predictions);
                     }
@@ -275,9 +276,14 @@ impl Drop for Running<'_> {
     }
 }
 
-fn window(inner: &crate::Inner, key: &[u32], cancel: &Cancellation) -> Result<Predictions, Error> {
+fn window(
+    inner: &crate::Inner,
+    key: &[u32],
+    cancel: &Cancellation,
+    split: bool,
+) -> Result<Predictions, Error> {
     cancel.check()?;
-    let logits = inner.net.logits(key, &cancel.0)?;
+    let logits = inner.net.logits(key, &cancel.0, split)?;
     let predictions = logits
         .chunks_exact(21)
         .skip(1)
