@@ -10,6 +10,7 @@ mod error;
 mod net;
 mod onnx;
 mod scan;
+mod tokenizer;
 
 pub use error::Error;
 pub use scan::{Category, Scan, Session, Span};
@@ -71,7 +72,7 @@ impl Default for Options {
 
 struct Inner {
     net: net::Net,
-    tokenizer: tokenizers::Tokenizer,
+    tokenizer: tokenizer::Tokenizer,
     pool: rayon::ThreadPool,
     options: Options,
     active: AtomicUsize,
@@ -104,7 +105,7 @@ impl Model {
         let assets = assets::load(directory)?;
         let net = net::Net::load(assets.tensors)?;
         let mut tokenizer =
-            tokenizers::Tokenizer::from_bytes(assets.tokenizer).map_err(|source| {
+            tokenizer::Tokenizer::from_bytes(assets.tokenizer).map_err(|source| {
                 Error::Tokenizer {
                     stage: "load",
                     source: Some(source),

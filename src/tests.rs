@@ -677,3 +677,24 @@ fn user_gets_explicit_missing_and_corrupt_asset_failures() {
         ));
     }
 }
+
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn email_range_survives_normalization_and_cache_reuse() {
+    let model = model(1);
+    let mut session = model.session(4).unwrap();
+    for prefix in ["\u{1e}", "\u{1e}\u{1f}", "", "<s>\u{1e}", "™\u{1e}"] {
+        let text = format!("{prefix}Contact alice@example.com.");
+        let start = text.find("alice@example.com").unwrap();
+        let scan = session.scan(&text, 0.8, &Cancellation::default()).unwrap();
+        let email = scan
+            .spans
+            .iter()
+            .find(|s| s.category == Category::Email)
+            .unwrap();
+        assert_eq!(email.bytes, start..start + "alice@example.com".len());
+        if prefix.is_empty() {
+            assert_eq!(scan.cached_windows, 1);
+        }
+    }
+}
