@@ -33,6 +33,8 @@ Keep one session per data owner. Sessions share model weights and compute thread
 
 The library performs synchronous CPU work. Use a bounded blocking executor from an async application. Excess requests return `Error::Busy`. Observed cancellation returns `Error::Cancelled` after active workers settle; cancellation racing with completion may return success. See [`Cancellation`](src/lib.rs) for the contract.
 
+For CPU inference, use a release build. On x86_64, `RUSTFLAGS="-C target-feature=+fma"` lets the compiler use hardware fused multiply-add. Enable it only if every deployment CPU supports FMA. For a development build, an application can set `opt-level = 3` under `[profile.dev.package.astrlink]` in its workspace `Cargo.toml`.
+
 ## Example
 
 ```sh
@@ -45,6 +47,7 @@ The example prints byte offsets, category and confidence as TSV. It does not pri
 
 - [Model assets and licenses](docs/model.md)
 - [Architecture and concurrency contract](docs/architecture.md)
+- [Magpie CPU compatibility](docs/upstream.md)
 - [Development and validation](docs/development.md)
 
 ## License and attribution
