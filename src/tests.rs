@@ -843,3 +843,30 @@ fn email_range_survives_normalization_and_cache_reuse() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn scan_matches_magpie_cpu_reference_spans() {
+    let text = concat!(
+        "联系人：张三，电话 13800138000，邮箱 zhangsan@example.com。\n",
+        "go 1.26\nrequire github.com/clipperhouse/uax29/v2 v2.2.0\n",
+    );
+    let scan = model(1)
+        .session(0)
+        .unwrap()
+        .scan(text, 0.8, &Cancellation::default())
+        .unwrap();
+    let spans: Vec<_> = scan
+        .spans
+        .into_iter()
+        .map(|s| (&text[s.bytes], s.category))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("张三", Category::PrivatePerson),
+            ("13800138000", Category::Phone),
+            ("zhangsan@example.com", Category::Email),
+        ]
+    );
+}
