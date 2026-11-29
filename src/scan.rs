@@ -1,10 +1,10 @@
 // Window selection and BIO decoding derive from Magpie (MIT, Copyright 2026 yetone).
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use rayon::prelude::*;
-
+use crate::turns::Turn;
 use crate::{Cancellation, Error, Model};
 
 const WINDOW: usize = 510;
@@ -178,26 +178,12 @@ impl Session {
             .map(|key| self.cache.get(key).cloned())
             .collect();
         let cached_windows = cached.iter().filter(|entry| entry.is_some()).count();
-        let predictions: Result<Vec<Predictions>, Error> = inner.pool.install(|| {
-            keys.par_iter()
-                .zip(&cached)
-                .map(|(key, hit)| {
-                    cancel.check()?;
-                    if let Some(hit) = hit {
-                        return Ok(Arc::clone(hit));
-                    }
-                    let logits = inner.net.logits(key, &cancel.0)?;
-                    let predictions = logits
-                        .chunks_exact(21)
-                        .skip(1)
-                        .take(key.len() - 2)
-                        .map(predict)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(Arc::from(predictions))
-                })
-                .collect()
-        });
-        let predictions = predictions?;
+        let computed_windows = ranges.len() - cached_windows;
+        let predictions = if computed_windows == 0 {
+            cached.into_iter().flatten().collect()
+        } else {
+            compute(inner, &keys, cached, computed_windows, cancel)?
+        };
         cancel.check()?;
         let selected = stitch(ids.len(), &ranges, &predictions);
         let spans = decode(offsets, &selected, threshold);
@@ -217,9 +203,94 @@ impl Session {
             spans,
             tokens: ids.len(),
             cached_windows,
-            computed_windows: ranges.len() - cached_windows,
+            computed_windows,
         })
     }
+}
+
+fn compute(
+    inner: &crate::Inner,
+    keys: &[Arc<[u32]>],
+    mut cached: Vec<Option<Predictions>>,
+    mut left: usize,
+    cancel: &Cancellation,
+) -> Result<Vec<Predictions>, Error> {
+    let failure: Mutex<Option<Error>> = Mutex::new(None);
+    let failed = AtomicBool::new(false);
+    let stop = || failed.load(Ordering::Relaxed) || cancel.check().is_err();
+    inner.pool.in_place_scope(|scope| {
+        for (key, slot) in keys
+            .iter()
+            .zip(&mut cached)
+            .filter(|(_, slot)| slot.is_none())
+        {
+            let Some(turn) = inner.turns.take(left, stop) else {
+                break;
+            };
+            left -= 1;
+            let (failure, failed) = (&failure, &failed);
+            let split = turn.split();
+            scope.spawn(move |_| {
+                let _running = Running {
+                    _turn: turn,
+                    failed,
+                };
+                match window(inner, key, cancel, split) {
+                    Ok(predictions) => {
+                        *slot = Some(predictions);
+                    }
+                    Err(error) => {
+                        failure
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert(error);
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    if let Some(error) = failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        return Err(error);
+    }
+    cancel.check()?;
+    cached
+        .into_iter()
+        .map(|slot| slot.ok_or_else(|| Error::Model("a window was not computed".into())))
+        .collect()
+}
+
+/// A window's turn while it runs. A panicking window marks its scan failed
+/// before the turn returns, so the scan starts no further window; the scope
+/// then resumes the panic on the calling thread.
+struct Running<'a> {
+    _turn: Turn<'a>,
+    failed: &'a AtomicBool,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn window(
+    inner: &crate::Inner,
+    key: &[u32],
+    cancel: &Cancellation,
+    split: bool,
+) -> Result<Predictions, Error> {
+    cancel.check()?;
+    let logits = inner.net.logits(key, &cancel.0, split)?;
+    let predictions = logits
+        .chunks_exact(21)
+        .skip(1)
+        .take(key.len() - 2)
+        .map(predict)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Arc::from(predictions))
 }
 
 pub(crate) fn windows(tokens: usize) -> Vec<Range<usize>> {

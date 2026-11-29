@@ -1,0 +1,73 @@
+use serde::Deserialize;
+use tokenizers::decoders::DecoderWrapper;
+use tokenizers::models::ModelWrapper;
+use tokenizers::normalizers::Precompiled;
+use tokenizers::pre_tokenizers::PreTokenizerWrapper;
+use tokenizers::processors::PostProcessorWrapper;
+use tokenizers::{NormalizedString, Normalizer, TokenizerImpl};
+use unicode_segmentation::UnicodeSegmentation;
+
+pub(crate) type Tokenizer = TokenizerImpl<
+    ModelWrapper,
+    GuardNormalizer,
+    PreTokenizerWrapper,
+    PostProcessorWrapper,
+    DecoderWrapper,
+>;
+
+#[derive(Deserialize)]
+pub(crate) struct GuardNormalizer {
+    normalizers: [Precompiled; 1],
+}
+
+impl Normalizer for GuardNormalizer {
+    fn normalize(&self, input: &mut NormalizedString) -> tokenizers::Result<()> {
+        let map = &self.normalizers[0];
+        let mut retained = Vec::<(char, isize)>::new();
+        let mut output = Vec::new();
+        let mut leading = 0;
+        let mut removed = false;
+        let mut changed = false;
+        let mut append = |source: &str, replacement: &str| {
+            changed |= source != replacement;
+            let mut original = source.chars();
+            for c in replacement.chars() {
+                if let Some(old) = original.next() {
+                    retained.push((old, 0));
+                    output.push((c, 0));
+                } else {
+                    output.push((c, 1));
+                }
+            }
+            let skip = original.count();
+            if skip != 0 {
+                removed = true;
+                if let Some((_, trailing)) = retained.last_mut() {
+                    *trailing -= skip as isize;
+                } else {
+                    leading += skip;
+                }
+            }
+        };
+        for cluster in input.get().graphemes(true) {
+            if cluster.len() < 6 {
+                if let Some(to) = map.transform(cluster) {
+                    append(cluster, to);
+                    continue;
+                }
+            }
+            for (i, c) in cluster.char_indices() {
+                let part = &cluster[i..i + c.len_utf8()];
+                append(part, map.transform(part).unwrap_or(part));
+            }
+        }
+        if changed {
+            // Deletions must precede expansion: an inserted character cannot also skip source bytes.
+            if removed {
+                input.transform(retained, leading);
+            }
+            input.transform(output, 0);
+        }
+        Ok(())
+    }
+}

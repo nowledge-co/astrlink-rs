@@ -43,6 +43,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokenizers",
+ "unicode-segmentation",
 ]
 
 [[package]]

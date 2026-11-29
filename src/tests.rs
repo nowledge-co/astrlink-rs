@@ -35,6 +35,97 @@ fn user_gets_complete_bounded_window_coverage() {
     }
 }
 
+fn wait_until(condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not reached"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Order in which waiting scans `(name, windows left)` get the one turn,
+/// arriving in the given order after a running window took it.
+fn turn_order(waiting: &[(&'static str, usize)]) -> Vec<&'static str> {
+    let turns = turns::Turns::new(1);
+    let order = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let running = turns.take(1, || false).unwrap();
+        for (i, &(name, left)) in waiting.iter().enumerate() {
+            let (turns, order) = (&turns, &order);
+            scope.spawn(move || {
+                let _turn = turns.take(left, || false).unwrap();
+                order.lock().unwrap().push(name);
+            });
+            wait_until(|| turns.snapshot() == (0, i + 1));
+        }
+        drop(running);
+    });
+    order.into_inner().unwrap()
+}
+
+#[test]
+fn user_gets_the_next_worker_turn_for_the_scan_with_fewest_windows_left() {
+    // Given scans waiting for a busy worker, when its window ends, then the scan
+    // with the fewest windows left goes next, and equal ones go in arrival order.
+    assert_eq!(
+        turn_order(&[("long", 5), ("short", 1), ("medium", 2)]),
+        ["short", "medium", "long"]
+    );
+    assert_eq!(
+        turn_order(&[("first", 2), ("second", 2)]),
+        ["first", "second"]
+    );
+}
+
+#[test]
+fn user_gets_a_cancelled_wait_without_holding_a_worker_turn() {
+    // Given a scan waiting for the only turn,
+    let turns = turns::Turns::new(1);
+    let cancel = Cancellation::default();
+    std::thread::scope(|scope| {
+        let running = turns.take(1, || false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (turns, cancel) = (&turns, &cancel);
+        scope.spawn(move || {
+            tx.send(turns.take(1, || cancel.check().is_err()).is_none())
+                .unwrap()
+        });
+        wait_until(|| turns.snapshot() == (0, 1));
+        cancel.cancel();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        assert_eq!(turns.snapshot(), (0, 0));
+        drop(running);
+    });
+    assert_eq!(turns.snapshot(), (1, 0));
+}
+
+#[test]
+fn user_gets_every_worker_for_a_lone_window_and_one_otherwise() {
+    let turns = turns::Turns::new(3);
+    // Given an idle model, when a scan's only window starts, then it splits
+    // over every worker until it ends.
+    let lone = turns.take(1, || false).unwrap();
+    assert!(lone.split());
+    assert_eq!(turns.snapshot(), (0, 0));
+    drop(lone);
+    assert_eq!(turns.snapshot(), (3, 0));
+    // Given an idle model, when a scan with several windows starts one, then
+    // that window takes one worker and leaves the rest to its other windows,
+    let first = turns.take(2, || false).unwrap();
+    assert!(!first.split());
+    assert_eq!(turns.snapshot(), (2, 0));
+    // and a later single window beside it takes one worker too.
+    let beside = turns.take(1, || false).unwrap();
+    assert!(!beside.split());
+    assert_eq!(turns.snapshot(), (1, 0));
+    // A model with one worker never splits.
+    let single = turns::Turns::new(1);
+    assert!(!single.take(1, || false).unwrap().split());
+}
+
 #[test]
 fn user_gets_original_cause_in_tokenizer_error_chain() {
     use std::error::Error as _;
@@ -439,8 +530,9 @@ fn model(workers: usize) -> Model {
 #[test]
 #[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
 fn user_gets_predictions_qualified_against_independent_onnx_runtime() {
-    // Given synthetic ORT fixtures, when executing Rust, then offsets and logits agree.
-    let model = model(1);
+    // Given synthetic ORT fixtures, when executing Rust, then offsets and logits
+    // agree, whether a window splits over workers or not.
+    let model = model(3);
     let oracle: Oracle = serde_json::from_str(include_str!("../testdata/oracle.json")).unwrap();
     assert!(
         !oracle.cases.is_empty(),
@@ -468,7 +560,23 @@ fn user_gets_predictions_qualified_against_independent_onnx_runtime() {
             .chain(case.ids)
             .chain(std::iter::once(2))
             .collect();
-        let actual = model.0.net.logits(&ids, &AtomicBool::new(false)).unwrap();
+        let actual = model
+            .0
+            .pool
+            .install(|| model.0.net.logits(&ids, &AtomicBool::new(false), true))
+            .unwrap();
+        let unsplit = model
+            .0
+            .net
+            .logits(&ids, &AtomicBool::new(false), false)
+            .unwrap();
+        assert!(
+            actual
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(unsplit.iter().map(|x| x.to_bits())),
+            "a split window must compute the same bits"
+        );
         assert_eq!(actual.len(), case.logits.len() * 21);
         for (actual, expected) in actual.chunks_exact(21).zip(&case.logits) {
             assert_eq!(expected.len(), 21);
@@ -480,7 +588,8 @@ fn user_gets_predictions_qualified_against_independent_onnx_runtime() {
             let argmax = |row: &[f32]| {
                 row.iter()
                     .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .rev()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
                     .unwrap()
                     .0
             };
@@ -649,6 +758,42 @@ fn user_gets_busy_and_input_limits_without_losing_admission() {
 }
 
 #[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn user_gets_a_short_scan_before_the_rest_of_a_long_one() {
+    let model = model(1);
+    let cancel = Cancellation::default();
+    let long_text = "Alice wrote to alice@example.org about the meeting. ".repeat(150);
+    std::thread::scope(|scope| {
+        let gate = model.0.turns.take(1, || false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (model, cancel) = (&model, &cancel);
+        for (i, text) in [long_text.as_str(), "Contact alice@example.com."]
+            .into_iter()
+            .enumerate()
+        {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let scan = model.session(0).unwrap().scan(text, 0.8, cancel);
+                tx.send((i, scan)).unwrap();
+            });
+            wait_until(|| model.0.turns.snapshot().1 == i + 1);
+        }
+        drop(gate);
+        let (first, short) = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        cancel.cancel();
+        let (second, _) = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!((first, second), (1, 0));
+        assert!(
+            short
+                .unwrap()
+                .spans
+                .iter()
+                .any(|s| s.category == Category::Email)
+        );
+    });
+}
+
+#[test]
 fn user_gets_explicit_missing_and_corrupt_asset_failures() {
     // Given an isolated asset directory, when bytes are missing or changed,
     // then loading reports the file and never executes an unverified model.
@@ -676,4 +821,52 @@ fn user_gets_explicit_missing_and_corrupt_asset_failures() {
             })
         ));
     }
+}
+
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn email_range_survives_normalization_and_cache_reuse() {
+    let model = model(1);
+    let mut session = model.session(4).unwrap();
+    for prefix in ["\u{1e}", "\u{1e}\u{1f}", "", "<s>\u{1e}", "™\u{1e}"] {
+        let text = format!("{prefix}Contact alice@example.com.");
+        let start = text.find("alice@example.com").unwrap();
+        let scan = session.scan(&text, 0.8, &Cancellation::default()).unwrap();
+        let email = scan
+            .spans
+            .iter()
+            .find(|s| s.category == Category::Email)
+            .unwrap();
+        assert_eq!(email.bytes, start..start + "alice@example.com".len());
+        if prefix.is_empty() {
+            assert_eq!(scan.cached_windows, 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn scan_matches_magpie_cpu_reference_spans() {
+    let text = concat!(
+        "联系人：张三，电话 13800138000，邮箱 zhangsan@example.com。\n",
+        "go 1.26\nrequire github.com/clipperhouse/uax29/v2 v2.2.0\n",
+    );
+    let scan = model(1)
+        .session(0)
+        .unwrap()
+        .scan(text, 0.8, &Cancellation::default())
+        .unwrap();
+    let spans: Vec<_> = scan
+        .spans
+        .into_iter()
+        .map(|s| (&text[s.bytes], s.category))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("张三", Category::PrivatePerson),
+            ("13800138000", Category::Phone),
+            ("zhangsan@example.com", Category::Email),
+        ]
+    );
 }

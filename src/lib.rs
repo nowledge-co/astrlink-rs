@@ -10,6 +10,8 @@ mod error;
 mod net;
 mod onnx;
 mod scan;
+mod tokenizer;
+mod turns;
 
 pub use error::Error;
 pub use scan::{Category, Scan, Session, Span};
@@ -44,7 +46,9 @@ impl Cancellation {
 /// Resource limits shared by all sessions of a model.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Number of compute threads, from 1 through 64 inclusive.
+    /// Number of compute threads, from 1 through 64 inclusive. At most this many
+    /// windows compute at once. The next one goes to the scan with the fewest
+    /// windows left.
     /// [`Model::load`] returns [`Error::Configuration`] outside this range.
     pub workers: usize,
     /// Maximum simultaneous scans, from 1 through 64 inclusive.
@@ -71,8 +75,9 @@ impl Default for Options {
 
 struct Inner {
     net: net::Net,
-    tokenizer: tokenizers::Tokenizer,
+    tokenizer: tokenizer::Tokenizer,
     pool: rayon::ThreadPool,
+    turns: turns::Turns,
     options: Options,
     active: AtomicUsize,
 }
@@ -104,7 +109,7 @@ impl Model {
         let assets = assets::load(directory)?;
         let net = net::Net::load(assets.tensors)?;
         let mut tokenizer =
-            tokenizers::Tokenizer::from_bytes(assets.tokenizer).map_err(|source| {
+            tokenizer::Tokenizer::from_bytes(assets.tokenizer).map_err(|source| {
                 Error::Tokenizer {
                     stage: "load",
                     source: Some(source),
@@ -130,6 +135,7 @@ impl Model {
             net,
             tokenizer,
             pool,
+            turns: turns::Turns::new(options.workers),
             options,
             active: AtomicUsize::new(0),
         })))
