@@ -25,8 +25,11 @@ pub(crate) fn parse(
     let mut tensors = HashMap::with_capacity(graph.initializer.len());
     for init in graph.initializer {
         let name = init.name.clone();
-        if name.is_empty() || tensors.contains_key(&name) {
-            return Err(Error::Model(format!("invalid initializer name {name:?}")));
+        if name.is_empty() {
+            return Err(Error::Model("initializer has no name".into()));
+        }
+        if tensors.contains_key(&name) {
+            return Err(Error::Model(format!("duplicate initializer {name:?}")));
         }
         let tensor = decode_tensor(init, external, external_name).map_err(|e| match e {
             Error::Model(reason) => Error::Model(format!("initializer {name:?}: {reason}")),
