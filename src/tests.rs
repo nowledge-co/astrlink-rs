@@ -54,14 +54,15 @@ fn user_gets_typed_configuration_and_cancellation_failures() {
 
 #[test]
 fn user_gets_complete_bounded_window_coverage() {
-    for (count, expected) in [
-        (0, vec![]),
-        (1, vec![0..1]),
-        (510, vec![0..510]),
-        (511, vec![0..510, 382..511]),
-        (892, vec![0..510, 382..892]),
-        (893, vec![0..510, 382..892, 764..893]),
-    ] {
+    let cases: &[(usize, &[std::ops::Range<usize>])] = &[
+        (0, &[]),
+        (1, std::slice::from_ref(&(0..1))),
+        (510, std::slice::from_ref(&(0..510))),
+        (511, &[0..510, 382..511]),
+        (892, &[0..510, 382..892]),
+        (893, &[0..510, 382..892, 764..893]),
+    ];
+    for &(count, expected) in cases {
         assert_eq!(scan::windows(count), expected);
     }
 }
