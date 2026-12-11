@@ -2,8 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// How often a waiting scan checks its stop condition. Cancellation is an
-/// atomic flag without a wake-up, so waiting re-checks it at this period.
+// Polling interval for the atomic cancellation flag, which has no wake-up channel.
 const STOP_CHECK: Duration = Duration::from_millis(20);
 
 pub(crate) struct Turns {
@@ -18,7 +17,6 @@ struct State {
     waiting: BTreeSet<(usize, u64)>,
 }
 
-/// Held turns. Dropping them, including during unwinding, returns them.
 pub(crate) struct Turn<'a> {
     turns: &'a Turns,
     held: usize,
@@ -46,7 +44,6 @@ impl Turns {
             if stop() {
                 state.waiting.remove(&key);
                 drop(state);
-                // This scan may have been first; the next one may now go.
                 self.changed.notify_all();
                 return None;
             }
@@ -56,7 +53,6 @@ impl Turns {
                 let held = if lone { self.count } else { 1 };
                 state.free -= held;
                 drop(state);
-                // The next waiting scan may find another free turn.
                 self.changed.notify_all();
                 return Some(Turn { turns: self, held });
             }
@@ -80,8 +76,6 @@ impl Turns {
 }
 
 impl Turn<'_> {
-    /// Whether the window may split over the pool: only when it holds every
-    /// worker, and there is more than one.
     pub(crate) fn split(&self) -> bool {
         self.held > 1
     }

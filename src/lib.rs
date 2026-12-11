@@ -1,9 +1,4 @@
 //! CPU inference for the pinned AstrLink Guard model.
-//!
-//! Load assets once with [`Model::load`], then create a [`Session`] per data owner.
-//! Sessions share a bounded compute pool. Each session has a private, in-memory
-//! window cache. Scans return UTF-8 byte ranges in the original input.
-//! No operation downloads assets or sends input over the network.
 
 mod assets;
 mod error;
@@ -23,16 +18,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use scan::Predictions;
 use turns::Turn;
 
-/// Cooperative cancellation, checked between model layers and windows.
-///
-/// Observed cancellation returns an error after workers settle. Tokenization
-/// and a running layer finish first. Cancellation racing with completion may
-/// return success. Cancellation is permanent for this token.
+/// Cooperative cancellation token checked between layers and windows.
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
 
 impl Cancellation {
-    /// Request cancellation of scans that use this token.
+    /// Request cancellation of scans using this token.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -49,14 +40,9 @@ impl Cancellation {
 /// Resource limits shared by all sessions of a model.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Number of compute threads, from 1 through 64 inclusive. At most this many
-    /// windows compute at once. The next one goes to the scan with the fewest
-    /// windows left.
-    /// [`Model::load`] returns [`Error::Configuration`] outside this range.
+    /// Compute threads (1..=64); waiting scans schedule fewest-windows-left first.
     pub workers: usize,
-    /// Maximum simultaneous scans, from 1 through 64 inclusive.
-    /// [`Model::load`] returns [`Error::Configuration`] outside this range.
-    /// Once this many scans are active, additional scans return [`Error::Busy`].
+    /// Maximum concurrent scans (1..=64); excess calls return [`Error::Busy`].
     pub max_in_flight: usize,
     /// Maximum UTF-8 input bytes per scan, checked before tokenization.
     pub max_bytes: usize,
@@ -86,17 +72,11 @@ struct Inner {
 }
 
 /// Immutable model weights and a shared compute budget.
-///
-/// Clones share weights, threads and admission limits. Separately loaded models
-/// have separate budgets. Reuse a model across callers to share the budget.
 #[derive(Clone)]
 pub struct Model(Arc<Inner>);
 
 impl Model {
-    /// Load the supported assets from a local directory and verify their hashes.
-    ///
-    /// The directory must contain `model_int8.onnx`, `model_int8.onnx_data`,
-    /// and `tokenizer.json`. See the repository model download guide.
+    /// Load and integrity-verify the pinned assets from a local directory.
     pub fn load(directory: &Path, options: Options) -> Result<Self, Error> {
         if !(1..=64).contains(&options.workers) {
             return Err(Error::Configuration("workers must be between 1 and 64"));
@@ -128,11 +108,7 @@ impl Model {
         })))
     }
 
-    /// Create a private window cache. Zero capacity disables caching.
-    ///
-    /// Capacity is at most 4096 windows. Each entry stores at most 512 token IDs
-    /// and 510 predictions. Token IDs can reveal input; discard the session when
-    /// its data owner changes. The cache has no disk representation.
+    /// Create a caller-owned session with a private FIFO window cache (0..=4096).
     pub fn session(&self, cache_windows: usize) -> Result<Session, Error> {
         if cache_windows > 4096 {
             return Err(Error::Configuration("cache_windows must be at most 4096"));
@@ -144,28 +120,19 @@ impl Model {
     }
 }
 
-/// A caller-owned scan session with a bounded, in-memory window cache.
-///
-/// Use one session per data owner. Mutable access prevents overlapping scans
-/// within a session. Different sessions share the model's compute budget.
+/// Caller-owned scan session with a bounded in-memory window cache.
 pub struct Session {
     model: Model,
     cache: scan::Cache,
 }
 
 impl Session {
-    /// Remove cached token IDs and predictions. This does not zero allocator memory.
+    /// Remove cached token IDs and predictions (does not zero allocator memory).
     pub fn clear_cache(&mut self) {
         self.cache.clear();
     }
 
-    /// Detect spans in `text` at the given probability threshold (0 through 1).
-    ///
-    /// The call is synchronous. Async applications must use a bounded blocking
-    /// executor. Threshold changes reuse cached predictions without changing them.
-    /// Observed cancellation waits for active workers and returns [`Error::Cancelled`].
-    /// See [`Cancellation`] for the completion race contract.
-    /// Windows from failed calls are not added to the cache.
+    /// Synchronously detect spans in `text` at probability `threshold` in `[0, 1]`.
     pub fn scan(
         &mut self,
         text: &str,
@@ -269,7 +236,7 @@ fn compute(
     cancel.check()
 }
 
-/// Marks the scan failed before dropping the turn on unwind so no further windows start.
+// Mark failed before dropping the turn on unwind so no further windows start.
 struct Running<'a> {
     _turn: Turn<'a>,
     failed: &'a AtomicBool,
