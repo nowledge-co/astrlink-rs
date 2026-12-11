@@ -522,6 +522,20 @@ fn user_gets_identical_serial_parallel_cached_and_edited_scans() {
 
 #[test]
 #[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn scanning_a_cached_window_does_not_refresh_its_fifo_position() {
+    let mut session = model(1).session(2).unwrap();
+    let cancel = Cancellation::default();
+    let mut scan = |text: &str| session.scan(text, 0.8, &cancel).unwrap();
+    let newer = "Contact alice@example.com.";
+    assert_eq!(scan(&"hello ".repeat(65)).computed_windows, 1);
+    assert_eq!(scan(newer).computed_windows, 1);
+    let mixed = scan(&"hello ".repeat(256));
+    assert_eq!((mixed.computed_windows, mixed.cached_windows), (1, 1));
+    assert_eq!(scan(newer).cached_windows, 1);
+}
+
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
 fn user_gets_busy_and_input_limits_without_losing_admission() {
     let dir = std::env::var_os("ASTRLINK_MODEL_DIR").unwrap();
     let model = Model::load(

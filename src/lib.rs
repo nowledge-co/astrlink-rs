@@ -171,8 +171,13 @@ impl Session {
         let keys = scan::window_keys(ids, &ranges);
         let mut slots: Vec<Option<Predictions>> =
             keys.iter().map(|key| self.cache.get(key)).collect();
-        let cached_windows = slots.iter().filter(|entry| entry.is_some()).count();
-        let computed_windows = ranges.len() - cached_windows;
+        let missed: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| entry.is_none().then_some(i))
+            .collect();
+        let computed_windows = missed.len();
+        let cached_windows = ranges.len() - computed_windows;
         if computed_windows > 0 {
             compute(inner, &keys, &mut slots, computed_windows, cancel)?;
         }
@@ -183,8 +188,9 @@ impl Session {
             .collect::<Result<_, _>>()?;
         let selected = scan::stitch(ids.len(), &ranges, &predictions);
         let spans = scan::decode(encoded.get_offsets(), &selected, threshold);
-        for (key, prediction) in keys.into_iter().zip(predictions) {
-            self.cache.insert(key, prediction);
+        for i in missed {
+            self.cache
+                .insert(Arc::clone(&keys[i]), Arc::clone(&predictions[i]));
         }
         Ok(Scan {
             spans,
