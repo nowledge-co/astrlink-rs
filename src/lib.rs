@@ -95,6 +95,7 @@ impl Model {
         }
         let assets = assets::load(directory)?;
         let tensors = onnx::parse(&assets.model, &assets.data, assets.data_file)?;
+        drop((assets.model, assets.data));
         let net = net::Net::load(tensors)?;
         let tokenizer = tokenizer::Tokenizer::load(assets.tokenizer)?;
         let pool = rayon::ThreadPoolBuilder::new()
