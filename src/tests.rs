@@ -551,18 +551,20 @@ fn user_gets_busy_and_input_limits_without_losing_admission() {
     let cancel = Cancellation::default();
     let worker_cancel = cancel.clone();
     let mut worker_session = model.session(8).unwrap();
+    let gate = model.0.turns.take(1, || false).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let result = worker_session.scan(&"hello world ".repeat(8000), 0.8, &worker_cancel);
+        let result = worker_session.scan("hello world", 0.8, &worker_cancel);
         let _ = tx.send((result, worker_session));
     });
-    wait_until(|| model.0.active.load(Ordering::Relaxed) > 0 || worker.is_finished());
-    let competing = session.scan("hello", 0.8, &Cancellation::default());
+    wait_until(|| model.0.turns.snapshot().1 == 1);
+    let competing = session.scan("", 0.8, &Cancellation::default());
     cancel.cancel();
     let (cancelled, mut worker_session) = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("cancelled scan did not settle within ten seconds");
     worker.join().unwrap();
+    drop(gate);
     assert!(matches!(competing, Err(Error::Busy)));
     assert!(matches!(cancelled, Err(Error::Cancelled)));
     worker_session
