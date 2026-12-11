@@ -18,7 +18,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use scan::Predictions;
 use turns::Turn;
 
-/// Cooperative cancellation token checked between layers and windows.
+/// Cooperative cancellation, checked between model layers and windows.
+///
+/// Observed cancellation returns an error after workers settle. Tokenization
+/// and a running layer finish first. Cancellation racing with completion may
+/// return success. Cancellation is permanent for this token.
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
 
