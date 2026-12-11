@@ -254,12 +254,19 @@ struct Permit<'a>(&'a AtomicUsize);
 
 impl Inner {
     fn admit(&self) -> Result<Permit<'_>, Error> {
-        self.active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                (active < self.options.max_in_flight).then_some(active + 1)
-            })
-            .map(|_| Permit(&self.active))
-            .map_err(|_| Error::Busy)
+        let mut active = self.active.load(Ordering::Relaxed);
+        while active < self.options.max_in_flight {
+            match self.active.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Permit(&self.active)),
+                Err(observed) => active = observed,
+            }
+        }
+        Err(Error::Busy)
     }
 }
 
