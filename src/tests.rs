@@ -553,7 +553,7 @@ fn user_gets_predictions_qualified_against_independent_onnx_runtime() {
     let mut labels_changed = 0;
     let mut rows = 0;
     for case in oracle.cases {
-        let encoding = model.0.tokenizer.encode(case.text.as_str(), false).unwrap();
+        let encoding = model.0.tokenizer.encode(case.text.as_str()).unwrap();
         assert_eq!(encoding.get_ids(), case.ids);
         assert_eq!(encoding.get_offsets(), case.offsets);
         let ids: Vec<u32> = std::iter::once(0)

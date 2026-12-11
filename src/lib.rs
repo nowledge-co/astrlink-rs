@@ -14,11 +14,14 @@ mod tokenizer;
 mod turns;
 
 pub use error::Error;
-pub use scan::{Category, Scan, Session, Span};
+pub use scan::{Category, Scan, Span};
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use scan::Predictions;
+use turns::Turn;
 
 /// Cooperative cancellation, checked between model layers and windows.
 ///
@@ -107,25 +110,9 @@ impl Model {
             return Err(Error::Configuration("input limits must be positive"));
         }
         let assets = assets::load(directory)?;
-        let net = net::Net::load(assets.tensors)?;
-        let mut tokenizer =
-            tokenizer::Tokenizer::from_bytes(assets.tokenizer).map_err(|source| {
-                Error::Tokenizer {
-                    stage: "load",
-                    source: Some(source),
-                }
-            })?;
-        tokenizer
-            .with_truncation(None)
-            .map_err(|source| Error::Tokenizer {
-                stage: "configure truncation",
-                source: Some(source),
-            })?;
-        tokenizer.with_padding(None);
-        // The shared tokenizer must not retain text across session owners.
-        let mut tokenizer_model = tokenizer.get_model().clone();
-        tokenizer_model.resize_cache(0);
-        tokenizer.with_model(tokenizer_model);
+        let tensors = onnx::parse(&assets.model, &assets.data, assets.data_file)?;
+        let net = net::Net::load(tensors)?;
+        let tokenizer = tokenizer::Tokenizer::load(assets.tokenizer)?;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(options.workers)
             .thread_name(|i| format!("astrlink-{i}"))
@@ -150,7 +137,149 @@ impl Model {
         if cache_windows > 4096 {
             return Err(Error::Configuration("cache_windows must be at most 4096"));
         }
-        Ok(Session::new(self.clone(), cache_windows))
+        Ok(Session {
+            model: self.clone(),
+            cache: scan::Cache::new(cache_windows),
+        })
+    }
+}
+
+/// A caller-owned scan session with a bounded, in-memory window cache.
+///
+/// Use one session per data owner. Mutable access prevents overlapping scans
+/// within a session. Different sessions share the model's compute budget.
+pub struct Session {
+    model: Model,
+    cache: scan::Cache,
+}
+
+impl Session {
+    /// Remove cached token IDs and predictions. This does not zero allocator memory.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Detect spans in `text` at the given probability threshold (0 through 1).
+    ///
+    /// The call is synchronous. Async applications must use a bounded blocking
+    /// executor. Threshold changes reuse cached predictions without changing them.
+    /// Observed cancellation waits for active workers and returns [`Error::Cancelled`].
+    /// See [`Cancellation`] for the completion race contract.
+    /// Windows from failed calls are not added to the cache.
+    pub fn scan(
+        &mut self,
+        text: &str,
+        threshold: f32,
+        cancel: &Cancellation,
+    ) -> Result<Scan, Error> {
+        cancel.check()?;
+        if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+            return Err(Error::Configuration(
+                "threshold must be finite and between 0 and 1",
+            ));
+        }
+        let inner = &self.model.0;
+        let _permit = inner.admit()?;
+        if text.len() > inner.options.max_bytes {
+            return Err(Error::InputLimit {
+                unit: "byte",
+                limit: inner.options.max_bytes,
+            });
+        }
+        let encoded = inner.tokenizer.encode(text)?;
+        cancel.check()?;
+        let ids = encoded.get_ids();
+        if ids.len() > inner.options.max_tokens {
+            return Err(Error::InputLimit {
+                unit: "token",
+                limit: inner.options.max_tokens,
+            });
+        }
+        let ranges = scan::windows(ids.len());
+        let keys = scan::window_keys(ids, &ranges);
+        let mut slots: Vec<Option<Predictions>> =
+            keys.iter().map(|key| self.cache.get(key)).collect();
+        let cached_windows = slots.iter().filter(|entry| entry.is_some()).count();
+        let computed_windows = ranges.len() - cached_windows;
+        if computed_windows > 0 {
+            compute(inner, &keys, &mut slots, computed_windows, cancel)?;
+        }
+        cancel.check()?;
+        let predictions: Vec<Predictions> = slots
+            .into_iter()
+            .map(|slot| slot.ok_or_else(|| Error::Model("a window was not computed".into())))
+            .collect::<Result<_, _>>()?;
+        let selected = scan::stitch(ids.len(), &ranges, &predictions);
+        let spans = scan::decode(encoded.get_offsets(), &selected, threshold);
+        for (key, prediction) in keys.into_iter().zip(predictions) {
+            self.cache.insert(key, prediction);
+        }
+        Ok(Scan {
+            spans,
+            tokens: ids.len(),
+            cached_windows,
+            computed_windows,
+        })
+    }
+}
+
+fn compute(
+    inner: &Inner,
+    keys: &[Arc<[u32]>],
+    slots: &mut [Option<Predictions>],
+    mut left: usize,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    let failure: Mutex<Option<Error>> = Mutex::new(None);
+    let failed = AtomicBool::new(false);
+    let stop = || failed.load(Ordering::Relaxed) || cancel.check().is_err();
+    inner.pool.in_place_scope(|scope| {
+        for (key, slot) in keys.iter().zip(slots).filter(|(_, slot)| slot.is_none()) {
+            let Some(turn) = inner.turns.take(left, stop) else {
+                break;
+            };
+            left -= 1;
+            let (failure, failed) = (&failure, &failed);
+            let split = turn.split();
+            scope.spawn(move |_| {
+                let _running = Running {
+                    _turn: turn,
+                    failed,
+                };
+                let result = cancel
+                    .check()
+                    .and_then(|()| inner.net.logits(key, &cancel.0, split))
+                    .and_then(|logits| scan::predictions_from_logits(&logits, key.len() - 2));
+                match result {
+                    Ok(predictions) => *slot = Some(predictions),
+                    Err(error) => {
+                        failure
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert(error);
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    if let Some(error) = failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        return Err(error);
+    }
+    cancel.check()
+}
+
+/// Marks the scan failed before dropping the turn on unwind so no further windows start.
+struct Running<'a> {
+    _turn: Turn<'a>,
+    failed: &'a AtomicBool,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -158,21 +287,12 @@ struct Permit<'a>(&'a AtomicUsize);
 
 impl Inner {
     fn admit(&self) -> Result<Permit<'_>, Error> {
-        let mut active = self.active.load(Ordering::Relaxed);
-        loop {
-            if active >= self.options.max_in_flight {
-                return Err(Error::Busy);
-            }
-            match self.active.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(Permit(&self.active)),
-                Err(current) => active = current,
-            }
-        }
+        self.active
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                (active < self.options.max_in_flight).then_some(active + 1)
+            })
+            .map(|_| Permit(&self.active))
+            .map_err(|_| Error::Busy)
     }
 }
 

@@ -44,13 +44,17 @@ impl Tensor {
 ///
 /// This extracts initializers, not an executable graph. The caller must verify
 /// the model and external buffer against the fixed artifact pins first.
-pub fn parse(model: &[u8], external: &[u8]) -> Result<HashMap<String, Tensor>, Error> {
-    let model = ModelProto::decode(model)
-        .map_err(|e| Error::Model(format!("model_int8.onnx protobuf: {e}")))?;
+pub fn parse(
+    model: &[u8],
+    external: &[u8],
+    external_name: &str,
+) -> Result<HashMap<String, Tensor>, Error> {
+    let model =
+        ModelProto::decode(model).map_err(|e| Error::Model(format!("model protobuf: {e}")))?;
     check_metadata(&model.metadata_props)?;
     let graph = model
         .graph
-        .ok_or_else(|| Error::Model("model_int8.onnx has no graph".into()))?;
+        .ok_or_else(|| Error::Model("model has no graph".into()))?;
     check_metadata(&graph.metadata_props)?;
     if !graph.sparse_initializer.is_empty() {
         return Err(Error::Model("sparse initializers are unsupported".into()));
@@ -64,7 +68,7 @@ pub fn parse(model: &[u8], external: &[u8]) -> Result<HashMap<String, Tensor>, E
         if tensors.contains_key(&name) {
             return Err(Error::Model(format!("duplicate initializer {name:?}")));
         }
-        let tensor = decode_tensor(initializer, external).map_err(|e| match e {
+        let tensor = decode_tensor(initializer, external, external_name).map_err(|e| match e {
             Error::Model(reason) => Error::Model(format!("initializer {name:?}: {reason}")),
             other => other,
         })?;
@@ -73,7 +77,7 @@ pub fn parse(model: &[u8], external: &[u8]) -> Result<HashMap<String, Tensor>, E
     Ok(tensors)
 }
 
-fn decode_tensor(t: TensorProto, external: &[u8]) -> Result<Tensor, Error> {
+fn decode_tensor(t: TensorProto, external: &[u8], external_name: &str) -> Result<Tensor, Error> {
     check_metadata(&t.metadata_props)?;
     check_metadata(&t.external_data)?;
     if t.segment.is_some() {
@@ -104,7 +108,7 @@ fn decode_tensor(t: TensorProto, external: &[u8]) -> Result<Tensor, Error> {
             if t.raw_data.is_some() || typed_fields != 0 {
                 return Err(Error::Model("external tensor also has inline data".into()));
             }
-            external_bytes(&t.external_data, external, expected)?.to_vec()
+            external_bytes(&t.external_data, external, external_name, expected)?.to_vec()
         }
         0 => {
             if !t.external_data.is_empty() {
@@ -219,6 +223,7 @@ fn typed_bytes(t: &TensorProto, expected: usize) -> Result<Vec<u8>, Error> {
 fn external_bytes<'a>(
     entries: &[StringEntry],
     external: &'a [u8],
+    external_name: &str,
     expected: usize,
 ) -> Result<&'a [u8], Error> {
     let mut location = None;
@@ -236,10 +241,10 @@ fn external_bytes<'a>(
             }
         }
     }
-    if location != Some("model_int8.onnx_data") {
-        return Err(Error::Model(
-            "external location must be model_int8.onnx_data".into(),
-        ));
+    if location != Some(external_name) {
+        return Err(Error::Model(format!(
+            "external location must be {external_name}"
+        )));
     }
     if length != expected {
         return Err(Error::Model(format!(
@@ -251,7 +256,7 @@ fn external_bytes<'a>(
         .ok_or_else(|| Error::Model("external offset plus length overflows".into()))?;
     external
         .get(offset..end)
-        .ok_or_else(|| Error::Model("external tensor exceeds model_int8.onnx_data".into()))
+        .ok_or_else(|| Error::Model(format!("external tensor exceeds {external_name}")))
 }
 
 fn decimal(value: &str, field: &str) -> Result<usize, Error> {
