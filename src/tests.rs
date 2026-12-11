@@ -243,6 +243,7 @@ fn user_gets_margin_stitched_predictions_across_overlapping_windows() {
     last[62..64].fill(pred(3, 1.0));
     last[64..132].fill(pred(2, 0.625));
     let selected = scan::stitch(516, &[0..510, 382..516], &[first.into(), last.into()]);
+    assert_eq!(selected.len(), 516);
     assert_eq!(
         pairs(&selected[443..447]),
         [(0, 1.0), (1, 0.875), (2, 0.75), (2, 0.625)]
