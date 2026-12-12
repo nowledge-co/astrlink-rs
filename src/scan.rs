@@ -132,24 +132,45 @@ pub(crate) fn windows(tokens: usize) -> Vec<Range<usize>> {
     ranges
 }
 
-pub(crate) fn window_keys(ids: &[u32], ranges: &[Range<usize>]) -> (Vec<Arc<[u32]>>, Vec<usize>) {
+pub(crate) struct Segment<'a> {
+    pub offsets: &'a [(usize, usize)],
+    pub ranges: Vec<Range<usize>>,
+    pub positions: Vec<usize>,
+    pub new_keys: Range<usize>,
+}
+
+pub(crate) fn window_keys(
+    encodings: &[tokenizers::Encoding],
+) -> (Vec<Arc<[u32]>>, Vec<Segment<'_>>) {
     let mut indices = HashMap::new();
     let mut keys = Vec::new();
-    let positions = ranges
-        .iter()
-        .map(|range| {
-            let tokens = &ids[range.clone()];
-            *indices.entry(tokens).or_insert_with(|| {
-                let mut key = Vec::with_capacity(tokens.len() + 2);
-                key.push(0);
-                key.extend_from_slice(tokens);
-                key.push(2);
-                keys.push(Arc::from(key));
-                keys.len() - 1
+    let mut segments = Vec::with_capacity(encodings.len());
+    for encoded in encodings {
+        let ids = encoded.get_ids();
+        let ranges = windows(ids.len());
+        let first = keys.len();
+        let positions = ranges
+            .iter()
+            .map(|range| {
+                let tokens = &ids[range.clone()];
+                *indices.entry(tokens).or_insert_with(|| {
+                    let mut key = Vec::with_capacity(tokens.len() + 2);
+                    key.push(0);
+                    key.extend_from_slice(tokens);
+                    key.push(2);
+                    keys.push(Arc::from(key));
+                    keys.len() - 1
+                })
             })
-        })
-        .collect();
-    (keys, positions)
+            .collect();
+        segments.push(Segment {
+            offsets: encoded.get_offsets(),
+            ranges,
+            positions,
+            new_keys: first..keys.len(),
+        });
+    }
+    (keys, segments)
 }
 
 pub(crate) fn predictions_from_logits(
