@@ -11,7 +11,6 @@ mod turns;
 pub use error::Error;
 pub use scan::{Category, Scan, Span};
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -169,37 +168,13 @@ impl Session {
             });
         }
         let ranges = scan::windows(ids.len());
-        let keys = scan::window_keys(ids, &ranges);
-        let mut unique_keys: Vec<Arc<[u32]>> = Vec::with_capacity(keys.len());
-        let mut positions: Vec<usize> = Vec::with_capacity(keys.len());
-        {
-            let mut first: HashMap<&[u32], usize> = HashMap::new();
-            for key in &keys {
-                positions.push(match first.get(key.as_ref()) {
-                    Some(&unique) => unique,
-                    None => {
-                        let unique = unique_keys.len();
-                        first.insert(key.as_ref(), unique);
-                        unique_keys.push(Arc::clone(key));
-                        unique
-                    }
-                });
-            }
-        }
-        let mut slots: Vec<Option<Predictions>> =
-            unique_keys.iter().map(|key| self.cache.get(key)).collect();
-        let cached_windows = positions
-            .iter()
-            .filter(|&&unique| slots[unique].is_some())
-            .count();
-        let missed: Vec<usize> = slots
-            .iter()
-            .enumerate()
-            .filter_map(|(unique, slot)| slot.is_none().then_some(unique))
-            .collect();
-        let computed_windows = missed.len();
+        let (keys, positions) = scan::window_keys(ids, &ranges);
+        let mut slots: Vec<_> = keys.iter().map(|key| self.cache.get(key)).collect();
+        let was_missed: Vec<_> = slots.iter().map(Option::is_none).collect();
+        let computed_windows = was_missed.iter().filter(|&&missing| missing).count();
+        let cached_windows = positions.iter().filter(|&&i| !was_missed[i]).count();
         if computed_windows > 0 {
-            compute(inner, &unique_keys, &mut slots, computed_windows, cancel)?;
+            compute(inner, &keys, &mut slots, computed_windows, cancel)?;
         }
         cancel.check()?;
         let predictions: Vec<Predictions> = positions
@@ -213,17 +188,9 @@ impl Session {
             .collect::<Result<Vec<_>, _>>()?;
         let selected = scan::stitch(ids.len(), &ranges, &predictions);
         let spans = scan::decode(encoded.get_offsets(), &selected, threshold);
-        let mut was_missed = vec![false; unique_keys.len()];
-        for &unique in &missed {
-            was_missed[unique] = true;
-        }
-        for (i, &unique) in positions.iter().enumerate() {
-            if !was_missed[unique] {
-                continue;
-            }
-            if let Some(prediction) = slots[unique].as_ref() {
-                self.cache
-                    .insert(Arc::clone(&keys[i]), Arc::clone(prediction));
+        for (i, prediction) in positions.into_iter().zip(predictions) {
+            if was_missed[i] {
+                self.cache.insert(Arc::clone(&keys[i]), prediction);
             }
         }
         Ok(Scan {

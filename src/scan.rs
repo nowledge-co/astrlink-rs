@@ -132,17 +132,24 @@ pub(crate) fn windows(tokens: usize) -> Vec<Range<usize>> {
     ranges
 }
 
-pub(crate) fn window_keys(ids: &[u32], ranges: &[Range<usize>]) -> Vec<Arc<[u32]>> {
-    ranges
+pub(crate) fn window_keys(ids: &[u32], ranges: &[Range<usize>]) -> (Vec<Arc<[u32]>>, Vec<usize>) {
+    let mut indices = HashMap::new();
+    let mut keys = Vec::new();
+    let positions = ranges
         .iter()
         .map(|range| {
-            let mut key = Vec::with_capacity(range.len() + 2);
-            key.push(0);
-            key.extend_from_slice(&ids[range.clone()]);
-            key.push(2);
-            Arc::from(key)
+            let tokens = &ids[range.clone()];
+            *indices.entry(tokens).or_insert_with(|| {
+                let mut key = Vec::with_capacity(tokens.len() + 2);
+                key.push(0);
+                key.extend_from_slice(tokens);
+                key.push(2);
+                keys.push(Arc::from(key));
+                keys.len() - 1
+            })
         })
-        .collect()
+        .collect();
+    (keys, positions)
 }
 
 pub(crate) fn predictions_from_logits(
