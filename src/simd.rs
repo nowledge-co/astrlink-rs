@@ -392,7 +392,7 @@ impl NullaryFnOnce for MatmulV3<'_> {
                     for ((&ak0, &ak1), bk) in a0_row
                         .iter()
                         .zip(a1_row.iter())
-                        .zip(b_panel.chunks_exact(NR))
+                        .zip(as_arrays::<NR, _>(b_panel).0)
                     {
                         let a0 = s.convert_u8x16_to_i16x16(cast(ak0));
                         let a1 = s.convert_u8x16_to_i16x16(cast(ak1));
@@ -481,7 +481,7 @@ impl NullaryFnOnce for MatmulV3<'_> {
                     let mut c2 = zero;
                     let mut c3 = zero;
                     let b_panel = &b_chunks[p * panel_k16..(p + 1) * panel_k16];
-                    for (&ak0, bk) in a0_row.iter().zip(b_panel.chunks_exact(NR)) {
+                    for (&ak0, bk) in a0_row.iter().zip(as_arrays::<NR, _>(b_panel).0) {
                         let a = s.convert_u8x16_to_i16x16(cast(ak0));
                         c0 = s.wrapping_add_i32x8(
                             c0,
@@ -1054,7 +1054,9 @@ impl NullaryFnOnce for AttendHeadV3<'_> {
             {
                 let (mut o00, mut o01, mut o02, mut o03) = (zero, zero, zero, zero);
                 let (mut o10, mut o11, mut o12, mut o13) = (zero, zero, zero, zero);
-                for ((&pra, &prb), v4) in pa.iter().zip(pb.iter()).zip(v_chunks.chunks_exact(4)) {
+                for ((&pra, &prb), v4) in
+                    pa.iter().zip(pb.iter()).zip(as_arrays::<4, _>(v_chunks).0)
+                {
                     let wa = s.splat_f32x8(pra * inva);
                     let wb = s.splat_f32x8(prb * invb);
 
@@ -1119,7 +1121,7 @@ impl NullaryFnOnce for AttendHeadV3<'_> {
             }
             let inv0 = softmax_row_v3(s, p0, self.scale);
             let (mut o00, mut o01, mut o02, mut o03) = (zero, zero, zero, zero);
-            for (&pr0, v4) in p0.iter().zip(v_chunks.chunks_exact(4)) {
+            for (&pr0, v4) in p0.iter().zip(as_arrays::<4, _>(v_chunks).0) {
                 let w0 = s.splat_f32x8(pr0 * inv0);
                 o00 = s.mul_add_f32x8(w0, cast(v4[0]), o00);
                 o01 = s.mul_add_f32x8(w0, cast(v4[1]), o01);

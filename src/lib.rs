@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rayon::prelude::*;
 use scan::Predictions;
 use turns::Turn;
 
@@ -145,6 +146,22 @@ impl Session {
         threshold: f32,
         cancel: &Cancellation,
     ) -> Result<Scan, Error> {
+        self.scan_batch(&[text], threshold, cancel)?
+            .pop()
+            .ok_or_else(|| Error::Model("missing scan result".into()))
+    }
+
+    /// Scan independent texts in order, with byte offsets relative to each text.
+    ///
+    /// The batch uses one admission slot. Byte and token limits apply to the
+    /// combined input. Cache hits use the initial session cache. Each new
+    /// window counts toward `computed_windows` in its first segment only.
+    pub fn scan_batch(
+        &mut self,
+        texts: &[impl AsRef<str>],
+        threshold: f32,
+        cancel: &Cancellation,
+    ) -> Result<Vec<Scan>, Error> {
         cancel.check()?;
         if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
             return Err(Error::Configuration(
@@ -153,53 +170,72 @@ impl Session {
         }
         let inner = &self.model.0;
         let _permit = inner.admit()?;
-        if text.len() > inner.options.max_bytes {
-            return Err(Error::InputLimit {
-                unit: "byte",
-                limit: inner.options.max_bytes,
-            });
+        let mut bytes_left = inner.options.max_bytes;
+        let mut tokens_left = inner.options.max_tokens;
+        let mut encodings = Vec::new();
+        for text in texts {
+            let text = text.as_ref();
+            bytes_left = bytes_left
+                .checked_sub(text.len())
+                .ok_or(Error::InputLimit {
+                    unit: "byte",
+                    limit: inner.options.max_bytes,
+                })?;
+            let encoded = inner.tokenizer.encode(text)?;
+            cancel.check()?;
+            tokens_left = tokens_left
+                .checked_sub(encoded.len())
+                .ok_or(Error::InputLimit {
+                    unit: "token",
+                    limit: inner.options.max_tokens,
+                })?;
+            encodings.push(encoded);
         }
-        let encoded = inner.tokenizer.encode(text)?;
-        cancel.check()?;
-        let ids = encoded.get_ids();
-        if ids.len() > inner.options.max_tokens {
-            return Err(Error::InputLimit {
-                unit: "token",
-                limit: inner.options.max_tokens,
-            });
-        }
-        let ranges = scan::windows(ids.len());
-        let (keys, positions) = scan::window_keys(ids, &ranges);
+        let (keys, segments) = scan::window_keys(&encodings);
         let mut slots: Vec<_> = keys.iter().map(|key| self.cache.get(key)).collect();
         let was_missed: Vec<_> = slots.iter().map(Option::is_none).collect();
         let computed_windows = was_missed.iter().filter(|&&missing| missing).count();
-        let cached_windows = positions.iter().filter(|&&i| !was_missed[i]).count();
         if computed_windows > 0 {
             compute(inner, &keys, &mut slots, computed_windows, cancel)?;
         }
         cancel.check()?;
-        let predictions: Vec<Predictions> = positions
-            .iter()
-            .map(|&unique| {
-                slots[unique]
-                    .as_ref()
-                    .map(Arc::clone)
-                    .ok_or_else(|| Error::Model("a window was not computed".into()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let selected = scan::stitch(ids.len(), &ranges, &predictions);
-        let spans = scan::decode(encoded.get_offsets(), &selected, threshold);
-        for (i, prediction) in positions.into_iter().zip(predictions) {
-            if was_missed[i] {
-                self.cache.insert(Arc::clone(&keys[i]), prediction);
+        let mut scans = Vec::with_capacity(segments.len());
+        for scan::Segment {
+            offsets,
+            ranges,
+            positions,
+            new_keys,
+        } in segments
+        {
+            let computed_windows = was_missed[new_keys]
+                .iter()
+                .filter(|&&missing| missing)
+                .count();
+            let cached_windows = positions.iter().filter(|&&i| !was_missed[i]).count();
+            let predictions: Vec<Predictions> = positions
+                .iter()
+                .map(|&unique| {
+                    slots[unique]
+                        .as_ref()
+                        .map(Arc::clone)
+                        .ok_or_else(|| Error::Model("a window was not computed".into()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let selected = scan::stitch(offsets.len(), &ranges, &predictions);
+            let spans = scan::decode(offsets, &selected, threshold);
+            for (i, prediction) in positions.into_iter().zip(predictions) {
+                if was_missed[i] {
+                    self.cache.insert(Arc::clone(&keys[i]), prediction);
+                }
             }
+            scans.push(Scan {
+                spans,
+                tokens: offsets.len(),
+                cached_windows,
+                computed_windows,
+            });
         }
-        Ok(Scan {
-            spans,
-            tokens: ids.len(),
-            cached_windows,
-            computed_windows,
-        })
+        Ok(scans)
     }
 }
 
@@ -210,6 +246,24 @@ fn compute(
     mut left: usize,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
+    let predict = |key: &[u32], split: bool| {
+        cancel.check()?;
+        let logits = inner.net.logits(key, &cancel.0, split)?;
+        scan::predictions_from_logits(&logits, key.len() - 2)
+    };
+    if left > 1 && left < inner.options.workers {
+        if let Some(_turn) = inner.turns.try_reserve_all() {
+            return inner.pool.install(|| {
+                keys.par_iter()
+                    .zip(slots.par_iter_mut())
+                    .filter(|(_, slot)| slot.is_none())
+                    .try_for_each(|(key, slot)| {
+                        *slot = Some(predict(key, true)?);
+                        Ok(())
+                    })
+            });
+        }
+    }
     let failure: Mutex<Option<Error>> = Mutex::new(None);
     let failed = AtomicBool::new(false);
     let stop = || failed.load(Ordering::Relaxed) || cancel.check().is_err();
@@ -226,11 +280,7 @@ fn compute(
                     _turn: turn,
                     failed,
                 };
-                let result = cancel
-                    .check()
-                    .and_then(|()| inner.net.logits(key, &cancel.0, split))
-                    .and_then(|logits| scan::predictions_from_logits(&logits, key.len() - 2));
-                match result {
+                match predict(key, split) {
                     Ok(predictions) => *slot = Some(predictions),
                     Err(error) => {
                         failure

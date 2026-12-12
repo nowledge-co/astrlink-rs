@@ -627,6 +627,13 @@ fn user_gets_busy_and_input_limits_without_losing_admission() {
             limit: 1
         })
     ));
+    assert!(matches!(
+        session.scan_batch(&["a", "a"], 0.8, &Cancellation::default()),
+        Err(Error::InputLimit {
+            unit: "token",
+            limit: 1
+        })
+    ));
     assert!(session.scan("", 0.8, &Cancellation::default()).is_ok());
 }
 
@@ -712,4 +719,59 @@ fn scan_matches_magpie_cpu_reference_spans() {
             ("zhangsan@example.com", Category::Email),
         ]
     );
+}
+
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn batch_scans_keep_segment_offsets_order_and_cache_isolation() {
+    let model = model(4);
+    let cancel = Cancellation::default();
+    let texts = [
+        "Contact alice@example.com.",
+        "",
+        "张三，邮箱 zhangsan@example.com。",
+        "Call Bob at bob@example.net.",
+    ];
+    let mut session = model.session(8).unwrap();
+    let scans = session.scan_batch(&texts, 0.8, &cancel).unwrap();
+    assert!(
+        scans[0]
+            .spans
+            .iter()
+            .any(|span| span.category == Category::Email
+                && &texts[0][span.bytes.clone()] == "alice@example.com")
+    );
+    let mut independent = model.session(0).unwrap();
+    let expected: Vec<_> = texts
+        .iter()
+        .map(|text| independent.scan(text, 0.8, &cancel).unwrap())
+        .collect();
+    assert_eq!(scans, expected);
+    let cached = session.scan_batch(&texts, 0.8, &cancel).unwrap();
+    for (hot, cold) in cached.iter().zip(&expected) {
+        assert_eq!(hot.spans, cold.spans);
+        assert_eq!(
+            (hot.computed_windows, hot.cached_windows),
+            (0, cold.computed_windows)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn identical_batch_windows_share_inference_without_sharing_offsets() {
+    let texts = [
+        "Contact alice@example.com.",
+        "\u{1e}Contact alice@example.com.",
+    ];
+    let mut session = model(4).session(0).unwrap();
+    let scans = session
+        .scan_batch(&texts, 0.8, &Cancellation::default())
+        .unwrap();
+    assert_eq!(scans.iter().map(|s| s.computed_windows).sum::<usize>(), 1);
+    for (text, scan) in texts.iter().zip(scans) {
+        assert!(scan.spans.iter().any(
+            |s| s.category == Category::Email && &text[s.bytes.clone()] == "alice@example.com"
+        ));
+    }
 }
