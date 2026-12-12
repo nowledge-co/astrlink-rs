@@ -72,17 +72,23 @@ impl Normalizer for GuardNormalizer {
         let map = &self.normalizers[0];
         // Most inputs are unchanged; avoid building both maps until a mapping differs.
         let mut changed = false;
-        for cluster in input.get().graphemes(true) {
+        'scan: for cluster in input.get().graphemes(true) {
             if cluster.len() < 6 {
                 if let Some(to) = map.transform(cluster) {
-                    changed |= to != cluster;
+                    if to != cluster {
+                        changed = true;
+                        break 'scan;
+                    }
                     continue;
                 }
             }
             for (i, c) in cluster.char_indices() {
                 let part = &cluster[i..i + c.len_utf8()];
                 if let Some(to) = map.transform(part) {
-                    changed |= to != part;
+                    if to != part {
+                        changed = true;
+                        break 'scan;
+                    }
                 }
             }
         }
