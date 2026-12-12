@@ -1,11 +1,9 @@
 // Window selection and BIO decoding derive from Magpie (MIT, Copyright 2026 yetone).
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-use crate::turns::Turn;
-use crate::{Cancellation, Error, Model};
+use crate::error::Error;
 
 const WINDOW: usize = 510;
 const STRIDE: usize = WINDOW - 128;
@@ -48,6 +46,8 @@ const CATEGORIES: [Category; 10] = [
     Category::PrivatePerson,
 ];
 
+const LABELS: usize = 1 + 2 * CATEGORIES.len();
+
 /// A detected range in the original input. Detection can miss or mislabel data.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Span {
@@ -68,229 +68,54 @@ pub struct Scan {
     pub tokens: usize,
     /// Number of windows whose predictions came from this session's cache.
     pub cached_windows: usize,
-    /// Number of windows evaluated during this call.
+    /// Number of distinct windows evaluated during this call; repeated identical sequences count once.
     pub computed_windows: usize,
 }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Prediction {
-    pub(super) tag: usize,
-    pub(super) probability: f32,
+    pub(crate) tag: usize,
+    pub(crate) probability: f32,
 }
 
-type Predictions = Arc<[Prediction]>;
+pub(crate) type Predictions = Arc<[Prediction]>;
 
-/// A caller-owned scan session with a bounded, in-memory window cache.
-///
-/// Use one session per data owner. Mutable access prevents overlapping scans
-/// within a session. Different sessions share the model's compute budget.
-pub struct Session {
-    model: Model,
+pub(crate) struct Cache {
     capacity: usize,
-    cache: HashMap<Arc<[u32]>, Predictions>,
+    entries: HashMap<Arc<[u32]>, Predictions>,
     order: VecDeque<Arc<[u32]>>,
 }
 
-impl Session {
-    pub(crate) fn new(model: Model, capacity: usize) -> Self {
+impl Cache {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            model,
             capacity,
-            cache: HashMap::new(),
+            entries: HashMap::new(),
             order: VecDeque::new(),
         }
     }
 
-    /// Remove cached token IDs and predictions. This does not zero allocator memory.
-    pub fn clear_cache(&mut self) {
-        self.cache.clear();
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
         self.order.clear();
     }
 
-    /// Detect spans in `text` at the given probability threshold (0 through 1).
-    ///
-    /// The call is synchronous. Async applications must use a bounded blocking
-    /// executor. Threshold changes reuse cached predictions without changing them.
-    /// Observed cancellation waits for active workers and returns [`Error::Cancelled`].
-    /// See [`Cancellation`] for the completion race contract.
-    /// Windows from failed calls are not added to the cache.
-    pub fn scan(
-        &mut self,
-        text: &str,
-        threshold: f32,
-        cancel: &Cancellation,
-    ) -> Result<Scan, Error> {
-        cancel.check()?;
-        if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
-            return Err(Error::Configuration(
-                "threshold must be finite and between 0 and 1",
-            ));
+    pub(crate) fn get(&self, key: &[u32]) -> Option<Predictions> {
+        self.entries.get(key).cloned()
+    }
+
+    pub(crate) fn insert(&mut self, key: Arc<[u32]>, value: Predictions) {
+        if self.capacity == 0 || self.entries.contains_key(&key) {
+            return;
         }
-        let model = self.model.clone();
-        let inner = &model.0;
-        let _permit = inner.admit()?;
-        if text.len() > inner.options.max_bytes {
-            return Err(Error::InputLimit {
-                unit: "byte",
-                limit: inner.options.max_bytes,
-            });
-        }
-        let encoded = inner
-            .tokenizer
-            .encode(text, false)
-            .map_err(|source| Error::Tokenizer {
-                stage: "encode",
-                source: Some(source),
-            })?;
-        cancel.check()?;
-        let ids = encoded.get_ids();
-        if ids.len() > inner.options.max_tokens {
-            return Err(Error::InputLimit {
-                unit: "token",
-                limit: inner.options.max_tokens,
-            });
-        }
-        let offsets = encoded.get_offsets();
-        if offsets.iter().any(|&(start, end)| {
-            start > end
-                || end > text.len()
-                || !text.is_char_boundary(start)
-                || !text.is_char_boundary(end)
-        }) {
-            return Err(Error::Tokenizer {
-                stage: "validate offsets",
-                source: None,
-            });
-        }
-        let ranges = windows(ids.len());
-        let keys: Vec<Arc<[u32]>> = ranges
-            .iter()
-            .map(|range| {
-                let mut key = Vec::with_capacity(range.len() + 2);
-                key.push(0);
-                key.extend_from_slice(&ids[range.clone()]);
-                key.push(2);
-                Arc::from(key)
-            })
-            .collect();
-        let cached: Vec<Option<Predictions>> = keys
-            .iter()
-            .map(|key| self.cache.get(key).cloned())
-            .collect();
-        let cached_windows = cached.iter().filter(|entry| entry.is_some()).count();
-        let computed_windows = ranges.len() - cached_windows;
-        let predictions = if computed_windows == 0 {
-            cached.into_iter().flatten().collect()
-        } else {
-            compute(inner, &keys, cached, computed_windows, cancel)?
-        };
-        cancel.check()?;
-        let selected = stitch(ids.len(), &ranges, &predictions);
-        let spans = decode(offsets, &selected, threshold);
-        for (key, prediction) in keys.into_iter().zip(predictions) {
-            if self.capacity == 0 || self.cache.contains_key(&key) {
-                continue;
+        if self.entries.len() == self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
             }
-            if self.cache.len() == self.capacity {
-                if let Some(old) = self.order.pop_front() {
-                    self.cache.remove(&old);
-                }
-            }
-            self.order.push_back(Arc::clone(&key));
-            self.cache.insert(key, prediction);
         }
-        Ok(Scan {
-            spans,
-            tokens: ids.len(),
-            cached_windows,
-            computed_windows,
-        })
+        self.order.push_back(Arc::clone(&key));
+        self.entries.insert(key, value);
     }
-}
-
-fn compute(
-    inner: &crate::Inner,
-    keys: &[Arc<[u32]>],
-    mut cached: Vec<Option<Predictions>>,
-    mut left: usize,
-    cancel: &Cancellation,
-) -> Result<Vec<Predictions>, Error> {
-    let failure: Mutex<Option<Error>> = Mutex::new(None);
-    let failed = AtomicBool::new(false);
-    let stop = || failed.load(Ordering::Relaxed) || cancel.check().is_err();
-    inner.pool.in_place_scope(|scope| {
-        for (key, slot) in keys
-            .iter()
-            .zip(&mut cached)
-            .filter(|(_, slot)| slot.is_none())
-        {
-            let Some(turn) = inner.turns.take(left, stop) else {
-                break;
-            };
-            left -= 1;
-            let (failure, failed) = (&failure, &failed);
-            let split = turn.split();
-            scope.spawn(move |_| {
-                let _running = Running {
-                    _turn: turn,
-                    failed,
-                };
-                match window(inner, key, cancel, split) {
-                    Ok(predictions) => {
-                        *slot = Some(predictions);
-                    }
-                    Err(error) => {
-                        failure
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get_or_insert(error);
-                        failed.store(true, Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-    });
-    if let Some(error) = failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        return Err(error);
-    }
-    cancel.check()?;
-    cached
-        .into_iter()
-        .map(|slot| slot.ok_or_else(|| Error::Model("a window was not computed".into())))
-        .collect()
-}
-
-/// A window's turn while it runs. A panicking window marks its scan failed
-/// before the turn returns, so the scan starts no further window; the scope
-/// then resumes the panic on the calling thread.
-struct Running<'a> {
-    _turn: Turn<'a>,
-    failed: &'a AtomicBool,
-}
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.failed.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-fn window(
-    inner: &crate::Inner,
-    key: &[u32],
-    cancel: &Cancellation,
-    split: bool,
-) -> Result<Predictions, Error> {
-    cancel.check()?;
-    let logits = inner.net.logits(key, &cancel.0, split)?;
-    let predictions = logits
-        .chunks_exact(21)
-        .skip(1)
-        .take(key.len() - 2)
-        .map(predict)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Arc::from(predictions))
 }
 
 pub(crate) fn windows(tokens: usize) -> Vec<Range<usize>> {
@@ -305,6 +130,39 @@ pub(crate) fn windows(tokens: usize) -> Vec<Range<usize>> {
         start += STRIDE;
     }
     ranges
+}
+
+pub(crate) fn window_keys(ids: &[u32], ranges: &[Range<usize>]) -> (Vec<Arc<[u32]>>, Vec<usize>) {
+    let mut indices = HashMap::new();
+    let mut keys = Vec::new();
+    let positions = ranges
+        .iter()
+        .map(|range| {
+            let tokens = &ids[range.clone()];
+            *indices.entry(tokens).or_insert_with(|| {
+                let mut key = Vec::with_capacity(tokens.len() + 2);
+                key.push(0);
+                key.extend_from_slice(tokens);
+                key.push(2);
+                keys.push(Arc::from(key));
+                keys.len() - 1
+            })
+        })
+        .collect();
+    (keys, positions)
+}
+
+pub(crate) fn predictions_from_logits(
+    logits: &[f32],
+    content_tokens: usize,
+) -> Result<Predictions, Error> {
+    let predictions = logits
+        .chunks_exact(LABELS)
+        .skip(1)
+        .take(content_tokens)
+        .map(predict)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Arc::from(predictions))
 }
 
 fn predict(row: &[f32]) -> Result<Prediction, Error> {

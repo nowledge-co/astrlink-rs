@@ -1,6 +1,6 @@
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
-load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml", "Cargo.lock"])
 
@@ -26,6 +26,13 @@ rust_library(
     rustc_flags = _RUST_FLAGS,
     visibility = ["//visibility:public"],
     deps = all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "scan",
+    srcs = ["examples/scan.rs"],
+    edition = "2024",
+    deps = [":astrlink"],
 )
 
 # Unit and opt-in model tests share this single compiled test carrier.

@@ -104,7 +104,8 @@ jobs:
             echo '::notice::Remote cache infrastructure is not configured; running correctness checks with local disk and repository caches.'
             echo 'Remote cache infrastructure is not configured. Disk and repository caches are active; they do not constitute remote-cache qualification.' >> "$GITHUB_STEP_SUMMARY"
           fi
-          bazel --batch --ignore_all_rc_files build "${options[@]}" //:astrlink
+          bazel --batch --ignore_all_rc_files build "${options[@]}" //:astrlink //:scan
+          python3 -I tools/test_scan.py bazel-bin/scan "$ASTRLINK_MODEL_DIR"
           bazel --batch --ignore_all_rc_files test "${options[@]}" \
             //:astrlink_test //:clippy \
             --test_arg=--include-ignored --test_arg=--nocapture --test_output=all
