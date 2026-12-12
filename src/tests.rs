@@ -396,6 +396,18 @@ fn user_gets_one_evaluation_for_repeated_window_sequences() {
     assert_eq!(hot.cached_windows, 3);
 }
 
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn user_keeps_the_fifo_order_across_repeated_windows() {
+    let mut session = model(1).session(1).unwrap();
+    let cancel = Cancellation::default();
+    let text = format!("{}a b", "a b c d ".repeat(318));
+    let first = session.scan(&text, 0.8, &cancel).unwrap();
+    assert_eq!((first.tokens, first.computed_windows), (1274, 2));
+    let second = session.scan(&text, 0.8, &cancel).unwrap();
+    assert_eq!(second.cached_windows, 2);
+}
+
 #[derive(serde::Deserialize)]
 struct Oracle {
     oracle: String,

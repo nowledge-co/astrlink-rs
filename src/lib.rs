@@ -213,10 +213,17 @@ impl Session {
             .collect::<Result<Vec<_>, _>>()?;
         let selected = scan::stitch(ids.len(), &ranges, &predictions);
         let spans = scan::decode(encoded.get_offsets(), &selected, threshold);
-        for unique in missed {
+        let mut was_missed = vec![false; unique_keys.len()];
+        for &unique in &missed {
+            was_missed[unique] = true;
+        }
+        for (i, &unique) in positions.iter().enumerate() {
+            if !was_missed[unique] {
+                continue;
+            }
             if let Some(prediction) = slots[unique].as_ref() {
                 self.cache
-                    .insert(Arc::clone(&unique_keys[unique]), Arc::clone(prediction));
+                    .insert(Arc::clone(&keys[i]), Arc::clone(prediction));
             }
         }
         Ok(Scan {
