@@ -9,6 +9,7 @@ repository = "https://github.com/nowledge-co/astrlink-rs"
 
 [dependencies]
 libm = "0.2"
+pulp = "0.22"
 prost = "0.14"
 rayon = "1.11"
 serde = { version = "1", features = ["derive"] }

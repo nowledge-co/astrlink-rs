@@ -1,5 +1,6 @@
 //! Fixed AstrLink Guard INT8 BERT network (adapted from Magpie and ORT MLAS, MIT).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7,6 +8,7 @@ use rayon::prelude::*;
 
 use crate::error::Error;
 use crate::onnx::Tensor;
+use crate::simd::{self, Kernels};
 
 const HIDDEN: usize = 384;
 const HEADS: usize = 12;
@@ -23,6 +25,7 @@ const INT8: i32 = 3;
 const INT64: i32 = 7;
 
 pub(crate) struct Net {
+    kernels: Kernels,
     word: Embedding,
     position: Vec<f32>,
     token_type: Vec<f32>,
@@ -57,7 +60,7 @@ struct LayerNorm {
     bias: Vec<f32>,
 }
 
-// Transposed from ONNX [input, output] so columns are contiguous for dot products.
+// Weights packed as [padded_output / 4, input / 16, 4, 16] for contiguous SIMD panel streaming.
 struct QuantizedMatrix {
     input: usize,
     output: usize,
@@ -65,6 +68,56 @@ struct QuantizedMatrix {
     scales: Vec<f32>,
     zero_points: Vec<i32>,
     sums: Vec<i32>,
+}
+
+#[derive(Default)]
+struct Scratch {
+    x: Vec<f32>,
+    buf_h: Vec<f32>,
+    qkv: Vec<f32>,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+    head_out: Vec<f32>,
+    context: Vec<f32>,
+    hidden: Vec<f32>,
+    quantized: Vec<u8>,
+    row_sums: Vec<i32>,
+    col_bias: Vec<i32>,
+    eff_scales: Vec<f32>,
+}
+
+impl Scratch {
+    fn prepare(&mut self, rows: usize) {
+        let ensure_f32 = |v: &mut Vec<f32>, n: usize| {
+            if v.len() < n {
+                v.resize(n, 0.0);
+            }
+        };
+        ensure_f32(&mut self.x, rows * HIDDEN);
+        ensure_f32(&mut self.buf_h, rows * HIDDEN);
+        ensure_f32(&mut self.qkv, rows * 3 * HIDDEN);
+        ensure_f32(&mut self.keys, HIDDEN * rows);
+        ensure_f32(&mut self.values, HIDDEN * rows);
+        ensure_f32(&mut self.head_out, HIDDEN * rows);
+        ensure_f32(&mut self.context, rows * HIDDEN);
+        ensure_f32(&mut self.hidden, rows * INTERMEDIATE);
+        if self.quantized.len() < rows * INTERMEDIATE {
+            self.quantized.resize(rows * INTERMEDIATE, 0);
+        }
+        if self.row_sums.len() < rows {
+            self.row_sums.resize(rows, 0);
+        }
+        if self.col_bias.len() < INTERMEDIATE {
+            self.col_bias.resize(INTERMEDIATE, 0);
+        }
+        if self.eff_scales.len() < INTERMEDIATE {
+            self.eff_scales.resize(INTERMEDIATE, 0.0);
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
 }
 
 impl Net {
@@ -125,6 +178,7 @@ impl Net {
         let classifier = qmat(&mut t, "onnx::MatMul_1478", HIDDEN, LABELS)?;
         let classifier_bias = floats(&mut t, "inner.classifier.bias", LABELS)?;
         Ok(Self {
+            kernels: Kernels::new(),
             word,
             position,
             token_type,
@@ -152,8 +206,42 @@ impl Net {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let workers = if split {
+            rayon::current_num_threads().max(1)
+        } else {
+            1
+        };
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            self.logits_with_scratch(ids, cancelled, workers, &mut s)
+        })
+    }
+
+    fn logits_with_scratch(
+        &self,
+        ids: &[u32],
+        cancelled: &AtomicBool,
+        workers: usize,
+        s: &mut Scratch,
+    ) -> Result<Vec<f32>, Error> {
         let rows = ids.len();
-        let mut x = vec![0.0; rows * HIDDEN];
+        let kernels = self.kernels;
+        let split = workers > 1;
+        s.prepare(rows);
+
+        let x = &mut s.x[..rows * HIDDEN];
+        let buf_h = &mut s.buf_h[..rows * HIDDEN];
+        let qkv = &mut s.qkv[..rows * 3 * HIDDEN];
+        let keys = &mut s.keys[..HIDDEN * rows];
+        let values = &mut s.values[..HIDDEN * rows];
+        let head_out = &mut s.head_out[..HIDDEN * rows];
+        let context = &mut s.context[..rows * HIDDEN];
+        let hidden = &mut s.hidden[..rows * INTERMEDIATE];
+        let quantized = &mut s.quantized[..rows * INTERMEDIATE];
+        let row_sums = &mut s.row_sums[..rows];
+        let col_bias = &mut s.col_bias[..INTERMEDIATE];
+        let eff_scales = &mut s.eff_scales[..INTERMEDIATE];
+
         for (t, (&id, row)) in ids.iter().zip(x.chunks_exact_mut(HIDDEN)).enumerate() {
             let w = &self.word.values[id as usize * HIDDEN..(id as usize + 1) * HIDDEN];
             let pos = &self.position[t * HIDDEN..(t + 1) * HIDDEN];
@@ -164,39 +252,84 @@ impl Net {
                 row[c] += pos[c];
             }
         }
-        self.embedding_norm.apply(&mut x);
+        self.embedding_norm.apply(kernels, x, workers);
         for layer in &self.layers {
             check_cancelled(cancelled)?;
-            let mut attended = {
-                let mut qkv = layer.qkv.matmul(&x, split)?;
-                add_bias(&mut qkv, &layer.qkv_bias);
-                layer
-                    .attention_out
-                    .matmul(&attention(&qkv, rows, split), split)?
-            };
+            layer.qkv.matmul_into(
+                kernels,
+                x,
+                Some(&layer.qkv_bias),
+                workers,
+                &mut quantized[..rows * HIDDEN],
+                row_sums,
+                &mut col_bias[..3 * HIDDEN],
+                &mut eff_scales[..3 * HIDDEN],
+                qkv,
+            )?;
+            attention_into(kernels, qkv, rows, workers, keys, values, head_out, context);
+            layer.attention_out.matmul_into(
+                kernels,
+                context,
+                None,
+                workers,
+                &mut quantized[..rows * HIDDEN],
+                row_sums,
+                &mut col_bias[..HIDDEN],
+                &mut eff_scales[..HIDDEN],
+                buf_h,
+            )?;
             layer
                 .attention_norm
-                .skip(&mut attended, &x, &layer.attention_bias);
-            let mut hidden = layer.up.matmul(&attended, split)?;
-            let activate = |row: &mut [f32]| {
-                for (c, v) in row.iter_mut().enumerate() {
-                    *v = gelu(*v + layer.up_bias[c]) * layer.smooth[c];
-                }
-            };
-            if split {
-                hidden.par_chunks_mut(INTERMEDIATE).for_each(activate);
+                .skip(kernels, buf_h, x, &layer.attention_bias, workers);
+            layer.up.matmul_into(
+                kernels,
+                buf_h,
+                None,
+                workers,
+                &mut quantized[..rows * HIDDEN],
+                row_sums,
+                &mut col_bias[..INTERMEDIATE],
+                &mut eff_scales[..INTERMEDIATE],
+                hidden,
+            )?;
+            if split && rows >= 8 {
+                let chunk_rows = rows.div_ceil(workers).max(1);
+                hidden
+                    .par_chunks_mut(chunk_rows * INTERMEDIATE)
+                    .for_each(|chunk| {
+                        kernels.gelu_smooth_rows(chunk, &layer.up_bias, &layer.smooth);
+                    });
             } else {
-                hidden.chunks_mut(INTERMEDIATE).for_each(activate);
+                kernels.gelu_smooth_rows(hidden, &layer.up_bias, &layer.smooth);
             }
-            let mut out = layer.down.matmul(&hidden, split)?;
+            layer.down.matmul_into(
+                kernels,
+                hidden,
+                None,
+                workers,
+                quantized,
+                row_sums,
+                &mut col_bias[..HIDDEN],
+                &mut eff_scales[..HIDDEN],
+                x,
+            )?;
             layer
                 .output_norm
-                .skip(&mut out, &attended, &layer.down_bias);
-            x = out;
+                .skip(kernels, x, buf_h, &layer.down_bias, workers);
         }
         check_cancelled(cancelled)?;
-        let mut out = self.classifier.matmul(&x, split)?;
-        add_bias(&mut out, &self.classifier_bias);
+        let mut out = vec![0.0; rows * LABELS];
+        self.classifier.matmul_into(
+            kernels,
+            x,
+            Some(&self.classifier_bias),
+            workers,
+            &mut quantized[..rows * HIDDEN],
+            row_sums,
+            &mut col_bias[..LABELS],
+            &mut eff_scales[..LABELS],
+            &mut out,
+        )?;
         ensure_finite(&out, "classifier output")?;
         check_cancelled(cancelled)?;
         Ok(out)
@@ -303,19 +436,12 @@ fn qmat(
 ) -> Result<QuantizedMatrix, Error> {
     let q = take(t, &format!("{name}_quantized"), INT8, &[input, output])?;
     let scales = positive_floats(t, &format!("{name}_scale"), output)?;
-    let zero_points = take(t, &format!("{name}_zero_point"), INT8, &[output])?
+    let zero_points: Vec<i32> = take(t, &format!("{name}_zero_point"), INT8, &[output])?
         .raw
         .into_iter()
         .map(|v| i32::from(v as i8))
         .collect();
-    let mut weights = vec![0i8; input * output];
-    let mut sums = vec![0i32; output];
-    for (c, col) in weights.chunks_exact_mut(input).enumerate() {
-        for (r, w) in col.iter_mut().enumerate() {
-            *w = q.raw[r * output + c] as i8;
-            sums[c] += i32::from(*w);
-        }
-    }
+    let (weights, sums) = simd::pack_weights(&q.raw, input, output);
     Ok(QuantizedMatrix {
         input,
         output,
@@ -327,58 +453,93 @@ fn qmat(
 }
 
 impl QuantizedMatrix {
-    fn matmul(&self, x: &[f32], split: bool) -> Result<Vec<f32>, Error> {
-        let (quantized, scale, zp) = quantize(x)?;
-        let mut out = vec![0.0; (x.len() / self.input) * self.output];
-        let multiply = |(row, res): (&[u8], &mut [f32])| {
-            let sum: i32 = row.iter().map(|&v| i32::from(v)).sum();
-            for (c, col) in self.weights.chunks_exact(self.input).enumerate() {
-                let wzp = self.zero_points[c];
-                // Expanded Σ(q - xz)(w - wz) stays exact in i32 (input <= 1536).
-                let val =
-                    dot(row, col) - wzp * sum - zp * self.sums[c] + self.input as i32 * zp * wzp;
-                res[c] = val as f32 * (scale * self.scales[c]);
-            }
-        };
-        if split {
-            quantized
-                .par_chunks_exact(self.input)
-                .zip(out.par_chunks_exact_mut(self.output))
-                .for_each(multiply);
-        } else {
-            quantized
-                .chunks_exact(self.input)
-                .zip(out.chunks_exact_mut(self.output))
-                .for_each(multiply);
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_into(
+        &self,
+        kernels: Kernels,
+        x: &[f32],
+        add_bias: Option<&[f32]>,
+        workers: usize,
+        quantized: &mut [u8],
+        row_sums: &mut [i32],
+        col_bias: &mut [i32],
+        eff_scales: &mut [f32],
+        out: &mut [f32],
+    ) -> Result<(), Error> {
+        let rows = x.len() / self.input;
+        let (scale, zp) = quantize_into(kernels, x, self.input, quantized, row_sums, workers)?;
+        for c in 0..self.output {
+            let wzp = self.zero_points[c];
+            col_bias[c] = (self.input as i32 * wzp - self.sums[c]) * zp;
+            eff_scales[c] = scale * self.scales[c];
         }
-        Ok(out)
+        if workers > 1 && rows > 2 {
+            // Round chunk height to multiples of 2 so AVX2 MR=2 stays aligned across tiles.
+            let mc = rows.div_ceil(workers).div_ceil(2) * 2;
+            quantized
+                .par_chunks(mc * self.input)
+                .zip(row_sums.par_chunks(mc))
+                .zip(out.par_chunks_mut(mc * self.output))
+                .for_each(|((a_chunk, rs_chunk), out_chunk)| {
+                    kernels.matmul_rows(
+                        a_chunk,
+                        rs_chunk,
+                        &self.weights,
+                        self.input,
+                        self.output,
+                        &self.zero_points,
+                        col_bias,
+                        eff_scales,
+                        add_bias,
+                        out_chunk,
+                    );
+                });
+        } else {
+            kernels.matmul_rows(
+                quantized,
+                row_sums,
+                &self.weights,
+                self.input,
+                self.output,
+                &self.zero_points,
+                col_bias,
+                eff_scales,
+                add_bias,
+                out,
+            );
+        }
+        Ok(())
     }
 }
 
 // Per-tensor ONNX DynamicQuantizeLinear with ties-to-even rounding and zero included in range.
-fn quantize(x: &[f32]) -> Result<(Vec<u8>, f32, i32), Error> {
-    ensure_finite(x, "activation")?;
-    let (lo, hi) = x
-        .iter()
-        .fold((0.0_f32, 0.0_f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+fn quantize_into(
+    kernels: Kernels,
+    x: &[f32],
+    input: usize,
+    quantized: &mut [u8],
+    row_sums: &mut [i32],
+    workers: usize,
+) -> Result<(f32, i32), Error> {
+    let (lo, hi) = kernels.min_max_finite(x)?;
     let scale = if hi == lo { 1.0 } else { (hi - lo) / 255.0 };
     if !scale.is_finite() || scale <= 0.0 {
         return Err(Error::Model("activation range cannot be quantized".into()));
     }
     let zp = (-lo / scale).clamp(0.0, 255.0).round_ties_even() as i32;
-    let values = x
-        .iter()
-        .map(|&v| ((v / scale).round_ties_even() as i32 + zp).clamp(0, 255) as u8)
-        .collect();
-    Ok((values, scale, zp))
-}
-
-// Widening to i32 avoids i16 saturation on extreme UINT8/INT8 pairs.
-fn dot(a: &[u8], b: &[i8]) -> i32 {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| i32::from(x) * i32::from(y))
-        .sum()
+    let rows = row_sums.len();
+    if workers > 1 && rows >= 16 {
+        let chunk_rows = rows.div_ceil(workers).max(1);
+        x.par_chunks(chunk_rows * input)
+            .zip(quantized.par_chunks_mut(chunk_rows * input))
+            .zip(row_sums.par_chunks_mut(chunk_rows))
+            .for_each(|((src, dst), sums)| {
+                kernels.quantize_rows(src, input, scale, zp, dst, sums);
+            });
+    } else {
+        kernels.quantize_rows(x, input, scale, zp, quantized, row_sums);
+    }
+    Ok((scale, zp))
 }
 
 impl LayerNorm {
@@ -389,162 +550,135 @@ impl LayerNorm {
         })
     }
 
-    fn apply(&self, x: &mut [f32]) {
-        for row in x.chunks_exact_mut(HIDDEN) {
-            let mean = row.iter().sum::<f32>() / HIDDEN as f32;
-            // Match ORT CPU E[x²] - E[x]² order; reassociation can shift quantized bins.
-            let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / HIDDEN as f32;
-            let dev = (mean_sq - mean * mean + 1e-12).sqrt();
-            for (c, v) in row.iter_mut().enumerate() {
-                *v = (*v - mean) / dev * self.weight[c] + self.bias[c];
-            }
+    fn apply(&self, kernels: Kernels, x: &mut [f32], workers: usize) {
+        let rows = x.len() / HIDDEN;
+        if workers > 1 && rows >= 16 {
+            let chunk_rows = rows.div_ceil(workers).max(1);
+            x.par_chunks_mut(chunk_rows * HIDDEN).for_each(|chunk| {
+                kernels.layer_norm_rows(chunk, None, None, &self.weight, &self.bias);
+            });
+        } else {
+            kernels.layer_norm_rows(x, None, None, &self.weight, &self.bias);
         }
     }
 
-    fn skip(&self, out: &mut [f32], residual: &[f32], bias: &[f32]) {
-        for (i, (v, r)) in out.iter_mut().zip(residual).enumerate() {
-            *v = *v + r + bias[i % HIDDEN];
+    fn skip(
+        &self,
+        kernels: Kernels,
+        out: &mut [f32],
+        residual: &[f32],
+        add_bias: &[f32],
+        workers: usize,
+    ) {
+        let rows = out.len() / HIDDEN;
+        if workers > 1 && rows >= 16 {
+            let chunk_rows = rows.div_ceil(workers).max(1);
+            out.par_chunks_mut(chunk_rows * HIDDEN)
+                .zip(residual.par_chunks(chunk_rows * HIDDEN))
+                .for_each(|(o_chunk, r_chunk)| {
+                    kernels.layer_norm_rows(
+                        o_chunk,
+                        Some(r_chunk),
+                        Some(add_bias),
+                        &self.weight,
+                        &self.bias,
+                    );
+                });
+        } else {
+            kernels.layer_norm_rows(
+                out,
+                Some(residual),
+                Some(add_bias),
+                &self.weight,
+                &self.bias,
+            );
         }
-        self.apply(out);
     }
 }
 
-fn add_bias(x: &mut [f32], bias: &[f32]) {
-    for row in x.chunks_exact_mut(bias.len()) {
-        for (v, b) in row.iter_mut().zip(bias) {
-            *v += b;
-        }
-    }
-}
-
-fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + mlas_erf(x * std::f32::consts::FRAC_1_SQRT_2))
-}
-
-fn attention(qkv: &[f32], tokens: usize, split: bool) -> Vec<f32> {
+#[allow(clippy::too_many_arguments)]
+fn attention_into(
+    kernels: Kernels,
+    qkv: &[f32],
+    tokens: usize,
+    workers: usize,
+    keys: &mut [f32],
+    values: &mut [f32],
+    head_out: &mut [f32],
+    context: &mut [f32],
+) {
     let scale = (1.0 / (HEAD_DIM as f64).sqrt()) as f32;
-    let mut keys = vec![0.0; HIDDEN * tokens];
-    let mut values = vec![0.0; HIDDEN * tokens];
-    for (t, row) in qkv.chunks_exact(3 * HIDDEN).enumerate() {
-        for h in 0..HEADS {
-            let base = h * HEAD_DIM;
+    let head_stride = tokens * HEAD_DIM;
+
+    // Pack K as [HEADS, HEAD_DIM, tokens] and V as [HEADS, tokens, HEAD_DIM], parallelized by head.
+    let pack_head = |(h, (k_head, v_head)): (usize, (&mut [f32], &mut [f32]))| {
+        let base = h * HEAD_DIM;
+        for (t, row) in qkv.chunks_exact(3 * HIDDEN).enumerate() {
+            let k_src = &row[HIDDEN + base..HIDDEN + base + HEAD_DIM];
             for c in 0..HEAD_DIM {
-                keys[(base + c) * tokens + t] = row[HIDDEN + base + c];
+                k_head[c * tokens + t] = k_src[c];
             }
-            let start = base * tokens + t * HEAD_DIM;
-            values[start..start + HEAD_DIM]
+            let v_start = t * HEAD_DIM;
+            v_head[v_start..v_start + HEAD_DIM]
                 .copy_from_slice(&row[2 * HIDDEN + base..2 * HIDDEN + base + HEAD_DIM]);
         }
-    }
-    let mut context = vec![0.0; tokens * HIDDEN];
-    let attend = |probs: &mut Vec<f32>, (i, out): (usize, &mut [f32])| {
-        let h = i % HEADS;
-        let q_off = (i / HEADS) * 3 * HIDDEN + h * HEAD_DIM;
-        let range = h * tokens * HEAD_DIM..(h + 1) * tokens * HEAD_DIM;
-        probs.fill(0.0);
-        for (&q, k_row) in qkv[q_off..q_off + HEAD_DIM]
-            .iter()
-            .zip(keys[range.clone()].chunks_exact(tokens))
-        {
-            for (s, &k) in probs.iter_mut().zip(k_row) {
-                *s = q.mul_add(k, *s);
-            }
-        }
-        for s in probs.iter_mut() {
-            *s *= scale;
-        }
-        let max = probs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        // Preserve ORT 16-lane reduction order; serial summation can shift quantized bins.
-        let mut sums = [0.0_f32; 16];
-        for (idx, s) in probs.iter_mut().enumerate() {
-            *s = mlas_exp(*s - max);
-            sums[idx % 16] += *s;
-        }
-        for idx in 0..8 {
-            sums[idx] += sums[idx + 8];
-        }
-        let inv = 1.0
-            / (((sums[0] + sums[1]) + (sums[2] + sums[3]))
-                + ((sums[4] + sums[5]) + (sums[6] + sums[7])));
-        for (&p, v_row) in probs.iter().zip(values[range].chunks_exact(HEAD_DIM)) {
-            let w = p * inv;
-            for (dst, &v) in out.iter_mut().zip(v_row) {
-                *dst = w.mul_add(v, *dst);
-            }
-        }
     };
-    if split {
-        context
-            .par_chunks_exact_mut(HEAD_DIM)
+    if workers > 1 {
+        keys.par_chunks_exact_mut(head_stride)
+            .zip(values.par_chunks_exact_mut(head_stride))
             .enumerate()
-            .for_each_init(|| vec![0.0; tokens], attend);
+            .for_each(pack_head);
     } else {
-        let mut probs = vec![0.0; tokens];
-        context
-            .chunks_exact_mut(HEAD_DIM)
+        keys.chunks_exact_mut(head_stride)
+            .zip(values.chunks_exact_mut(head_stride))
             .enumerate()
-            .for_each(|item| attend(&mut probs, item));
+            .for_each(pack_head);
     }
-    context
-}
 
-fn horner(x: f32, init: f32, coeffs: &[f32]) -> f32 {
-    coeffs.iter().fold(init, |acc, &c| acc.mul_add(x, c))
-}
-
-// ORT v1.23.2 MLAS erf polynomial; libm::erff rounding crosses INT8 bins after SmoothQuant.
-fn mlas_erf(x: f32) -> f32 {
-    let a = x.abs().min(3.925);
-    let r = if a <= 0.921875 {
-        let r = horner(
-            a * a,
-            -0.00059910497,
-            &[
-                0.004993396,
-                -0.026766734,
-                0.112818025,
-                -0.37612486,
-                0.12837915,
-            ],
-        );
-        r.mul_add(a, a)
+    // Run attention grouped by head so keys_head & values_head stay L1/L2-hot across all tokens.
+    if workers > 1 {
+        let splits_per_head = if workers > HEADS && tokens >= 64 {
+            workers.div_ceil(HEADS).min(4)
+        } else {
+            1
+        };
+        let chunk_t = tokens.div_ceil(splits_per_head).div_ceil(4) * 4;
+        head_out
+            .par_chunks_exact_mut(head_stride)
+            .enumerate()
+            .for_each(|(h, h_out)| {
+                let k_head = &keys[h * head_stride..(h + 1) * head_stride];
+                let v_head = &values[h * head_stride..(h + 1) * head_stride];
+                if splits_per_head == 1 {
+                    kernels
+                        .attend_head_range(qkv, k_head, v_head, tokens, h, 0, tokens, scale, h_out);
+                } else {
+                    h_out
+                        .par_chunks_mut(chunk_t * HEAD_DIM)
+                        .enumerate()
+                        .for_each(|(bi, sub)| {
+                            let t_start = bi * chunk_t;
+                            let t_end = (t_start + chunk_t).min(tokens);
+                            kernels.attend_head_range(
+                                qkv, k_head, v_head, tokens, h, t_start, t_end, scale, sub,
+                            );
+                        });
+                }
+            });
     } else {
-        let r = horner(
-            a,
-            1.7294893e-05,
-            &[
-                -0.00038320868,
-                0.0038839343,
-                -0.02425456,
-                0.10677785,
-                0.6348467,
-                0.12871751,
-            ],
-        );
-        let e = -r.mul_add(a, a);
-        let n = std::f32::consts::LOG2_E.mul_add(e, 12582912.0) - 12582912.0;
-        let fx = n.mul_add(-1.4286068e-06, n.mul_add(-0.69314575, e));
-        let y = horner(
-            fx,
-            0.0013831981,
-            &[0.0083755, 0.04166895, 0.16666447, 0.49999985, 1.0, 1.0],
-        );
-        1.0 - y * f32::from_bits(((n as i32 + 127) as u32) << 23)
-    };
-    r.copysign(x)
-}
+        for (h, h_out) in head_out.chunks_exact_mut(head_stride).enumerate() {
+            let k_head = &keys[h * head_stride..(h + 1) * head_stride];
+            let v_head = &values[h * head_stride..(h + 1) * head_stride];
+            kernels.attend_head_range(qkv, k_head, v_head, tokens, h, 0, tokens, scale, h_out);
+        }
+    }
 
-// ORT v1.23.2 MLAS exp polynomial preserving f32 rounding and subnormal scaling via scalbnf.
-fn mlas_exp(x: f32) -> f32 {
-    let x = x.max(-103.972084);
-    let n = std::f32::consts::LOG2_E.mul_add(x, 12582912.0) - 12582912.0;
-    let x = n.mul_add(-1.4286068e-06, n.mul_add(-0.69314575, x));
-    let p = [
-        0x3c092f6e, 0x3d2aadad, 0x3e2aaa28, 0x3efffffb, 0x3f800000, 0x3f800000,
-    ]
-    .into_iter()
-    .fold(f32::from_bits(0x3ab4a000), |p, bits| {
-        p.mul_add(x, f32::from_bits(bits))
-    });
-    libm::scalbnf(p, n as i32)
+    // Scatter [HEADS, tokens, HEAD_DIM] -> [tokens, HIDDEN].
+    for (t, ctx_row) in context.chunks_exact_mut(HIDDEN).enumerate() {
+        for h in 0..HEADS {
+            let src = h * head_stride + t * HEAD_DIM;
+            ctx_row[h * HEAD_DIM..(h + 1) * HEAD_DIM]
+                .copy_from_slice(&head_out[src..src + HEAD_DIM]);
+        }
+    }
 }

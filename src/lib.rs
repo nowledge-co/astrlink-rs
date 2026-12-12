@@ -5,6 +5,7 @@ mod error;
 mod net;
 mod onnx;
 mod scan;
+mod simd;
 mod tokenizer;
 mod turns;
 
