@@ -44,7 +44,7 @@ fn read_verified(dir: &Path, pin: &Pin) -> Result<Vec<u8>, Error> {
     use std::io::Read;
 
     let path = dir.join(pin.file);
-    let file = File::open(&path).map_err(|source| Error::Io {
+    let file = open_regular(&path).map_err(|source| Error::Io {
         path: path.clone(),
         source,
     })?;
@@ -57,4 +57,25 @@ fn read_verified(dir: &Path, pin: &Pin) -> Result<Vec<u8>, Error> {
         return Err(Error::Integrity { file: pin.file });
     }
     Ok(bytes)
+}
+
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    // O_NONBLOCK keeps a FIFO from waiting for a writer; the metadata check then rejects non-files.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }

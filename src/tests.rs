@@ -358,6 +358,29 @@ fn user_gets_explicit_missing_and_corrupt_asset_failures() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn user_gets_an_asset_error_instead_of_a_blocked_load_for_a_special_file() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("astrlink-fifo-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("model_int8.onnx");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = Model::load(&dir, Options::default());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert!(matches!(result, Err(Error::Io { path: p, .. }) if p == path));
+}
+
 #[derive(serde::Deserialize)]
 struct Oracle {
     oracle: String,

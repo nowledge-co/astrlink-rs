@@ -18,6 +18,9 @@ thiserror = "2"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 unicode-segmentation = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 lto = "thin"
 
