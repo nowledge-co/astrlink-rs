@@ -1,5 +1,5 @@
 //! Read text from stdin and print detection metadata as TSV.
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use astrlink::{Cancellation, Error, Model, Options};
@@ -26,12 +26,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = String::from_utf8(bytes)?;
     let mut session = model.session(64)?;
     let result = session.scan(&text, 0.8, &Cancellation::default())?;
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
     for span in result.spans {
         // Print offsets only. The input can contain personal data or secrets.
-        println!(
+        if let Err(error) = writeln!(
+            out,
             "{}\t{}\t{:?}\t{:.6}",
             span.bytes.start, span.bytes.end, span.category, span.confidence
-        );
+        ) {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
     }
     Ok(())
 }
