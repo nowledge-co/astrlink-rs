@@ -68,7 +68,7 @@ pub struct Scan {
     pub tokens: usize,
     /// Number of windows whose predictions came from this session's cache.
     pub cached_windows: usize,
-    /// Number of windows evaluated during this call.
+    /// Number of distinct windows evaluated during this call; repeated identical sequences count once.
     pub computed_windows: usize,
 }
 

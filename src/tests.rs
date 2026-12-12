@@ -381,6 +381,21 @@ fn user_gets_an_asset_error_instead_of_a_blocked_load_for_a_special_file() {
     assert!(matches!(result, Err(Error::Io { path: p, .. }) if p == path));
 }
 
+#[test]
+#[ignore = "requires pinned assets; run explicitly with ASTRLINK_MODEL_DIR"]
+fn user_gets_one_evaluation_for_repeated_window_sequences() {
+    let mut session = model(1).session(16).unwrap();
+    let cancel = Cancellation::default();
+    let text = "hello ".repeat(637);
+    let cold = session.scan(&text, 0.8, &cancel).unwrap();
+    assert_eq!(cold.tokens, 1274);
+    assert_eq!(cold.computed_windows, 1);
+    assert_eq!(cold.cached_windows, 0);
+    let hot = session.scan(&text, 0.8, &cancel).unwrap();
+    assert_eq!(hot.computed_windows, 0);
+    assert_eq!(hot.cached_windows, 3);
+}
+
 #[derive(serde::Deserialize)]
 struct Oracle {
     oracle: String,
