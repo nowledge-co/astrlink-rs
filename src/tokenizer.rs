@@ -70,13 +70,30 @@ struct GuardNormalizer {
 impl Normalizer for GuardNormalizer {
     fn normalize(&self, input: &mut NormalizedString) -> tokenizers::Result<()> {
         let map = &self.normalizers[0];
+        // Most inputs are unchanged; avoid building both maps until a mapping differs.
+        let mut changed = false;
+        for cluster in input.get().graphemes(true) {
+            if cluster.len() < 6 {
+                if let Some(to) = map.transform(cluster) {
+                    changed |= to != cluster;
+                    continue;
+                }
+            }
+            for (i, c) in cluster.char_indices() {
+                let part = &cluster[i..i + c.len_utf8()];
+                if let Some(to) = map.transform(part) {
+                    changed |= to != part;
+                }
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
         let mut retained = Vec::<(char, isize)>::new();
         let mut output = Vec::new();
         let mut leading = 0;
         let mut removed = false;
-        let mut changed = false;
         let mut append = |source: &str, replacement: &str| {
-            changed |= source != replacement;
             let mut original = source.chars();
             for c in replacement.chars() {
                 if let Some(old) = original.next() {
@@ -108,13 +125,11 @@ impl Normalizer for GuardNormalizer {
                 append(part, map.transform(part).unwrap_or(part));
             }
         }
-        if changed {
-            // Deletions must precede expansion: an inserted character cannot also skip source bytes.
-            if removed {
-                input.transform(retained, leading);
-            }
-            input.transform(output, 0);
+        // Deletions must precede expansion: an inserted character cannot also skip source bytes.
+        if removed {
+            input.transform(retained, leading);
         }
+        input.transform(output, 0);
         Ok(())
     }
 }
