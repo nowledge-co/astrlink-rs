@@ -1,6 +1,6 @@
 //! Fixed AstrLink Guard INT8 BERT network (adapted from Magpie and ORT MLAS, MIT).
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -117,7 +117,7 @@ impl Scratch {
 }
 
 thread_local! {
-    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+    static SCRATCH: Cell<Scratch> = Cell::new(Scratch::default());
 }
 
 impl Net {
@@ -212,8 +212,11 @@ impl Net {
             1
         };
         SCRATCH.with(|cell| {
-            let mut s = cell.borrow_mut();
-            self.logits_with_scratch(ids, cancelled, workers, &mut s)
+            // Rayon can run another window on this thread while waiting for row tasks.
+            let mut s = cell.take();
+            let result = self.logits_with_scratch(ids, cancelled, workers, &mut s);
+            cell.set(s);
+            result
         })
     }
 

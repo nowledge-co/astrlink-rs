@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rayon::prelude::*;
 use scan::Predictions;
 use turns::Turn;
 
@@ -210,6 +211,24 @@ fn compute(
     mut left: usize,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
+    let predict = |key: &[u32], split: bool| {
+        cancel.check()?;
+        let logits = inner.net.logits(key, &cancel.0, split)?;
+        scan::predictions_from_logits(&logits, key.len() - 2)
+    };
+    if left > 1 && left < inner.options.workers {
+        if let Some(_turn) = inner.turns.try_reserve_all() {
+            return inner.pool.install(|| {
+                keys.par_iter()
+                    .zip(slots.par_iter_mut())
+                    .filter(|(_, slot)| slot.is_none())
+                    .try_for_each(|(key, slot)| {
+                        *slot = Some(predict(key, true)?);
+                        Ok(())
+                    })
+            });
+        }
+    }
     let failure: Mutex<Option<Error>> = Mutex::new(None);
     let failed = AtomicBool::new(false);
     let stop = || failed.load(Ordering::Relaxed) || cancel.check().is_err();
@@ -226,11 +245,7 @@ fn compute(
                     _turn: turn,
                     failed,
                 };
-                let result = cancel
-                    .check()
-                    .and_then(|()| inner.net.logits(key, &cancel.0, split))
-                    .and_then(|logits| scan::predictions_from_logits(&logits, key.len() - 2));
-                match result {
+                match predict(key, split) {
                     Ok(predictions) => *slot = Some(predictions),
                     Err(error) => {
                         failure

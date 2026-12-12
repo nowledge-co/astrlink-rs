@@ -35,6 +35,18 @@ impl Turns {
         }
     }
 
+    pub(crate) fn try_reserve_all(&self) -> Option<Turn<'_>> {
+        let mut state = self.lock();
+        if state.free != self.count || !state.waiting.is_empty() {
+            return None;
+        }
+        state.free = 0;
+        Some(Turn {
+            turns: self,
+            held: self.count,
+        })
+    }
+
     pub(crate) fn take(&self, left: usize, stop: impl Fn() -> bool) -> Option<Turn<'_>> {
         let mut state = self.lock();
         state.arrivals += 1;
