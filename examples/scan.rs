@@ -4,7 +4,17 @@ use std::path::PathBuf;
 
 use astrlink::{Cancellation, Error, Model, Options};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let directory = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
@@ -23,9 +33,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         .into());
     }
-    let text = String::from_utf8(bytes)?;
+    let text = std::str::from_utf8(&bytes)?;
     let mut session = model.session(64)?;
-    let result = session.scan(&text, 0.8, &Cancellation::default())?;
+    let result = session.scan(text, 0.8, &Cancellation::default())?;
     let stdout = io::stdout();
     let mut out = stdout.lock();
     for span in result.spans {
