@@ -610,8 +610,12 @@ fn attention_into(
     let scale = (1.0 / (HEAD_DIM as f64).sqrt()) as f32;
     let head_stride = tokens * HEAD_DIM;
 
-    // Pack K as [HEADS, HEAD_DIM, tokens] and V as [HEADS, tokens, HEAD_DIM], parallelized by head.
-    let pack_head = |(h, (k_head, v_head)): (usize, (&mut [f32], &mut [f32]))| {
+    let splits = if tokens >= 64 {
+        workers.div_ceil(HEADS).min(4)
+    } else {
+        1
+    };
+    let attend = |h: usize, k_head: &mut [f32], v_head: &mut [f32], out: &mut [f32]| {
         let base = h * HEAD_DIM;
         for (t, row) in qkv.chunks_exact(3 * HIDDEN).enumerate() {
             let k_src = &row[HIDDEN + base..HIDDEN + base + HEAD_DIM];
@@ -622,55 +626,40 @@ fn attention_into(
             v_head[v_start..v_start + HEAD_DIM]
                 .copy_from_slice(&row[2 * HIDDEN + base..2 * HIDDEN + base + HEAD_DIM]);
         }
+        if splits == 1 {
+            kernels.attend_head_range(qkv, k_head, v_head, tokens, h, 0, tokens, scale, out);
+            return;
+        }
+        let chunk = tokens.div_ceil(splits).next_multiple_of(4);
+        out.par_chunks_mut(chunk * HEAD_DIM)
+            .enumerate()
+            .for_each(|(i, rows)| {
+                let start = i * chunk;
+                kernels.attend_head_range(
+                    qkv,
+                    k_head,
+                    v_head,
+                    tokens,
+                    h,
+                    start,
+                    start + rows.len() / HEAD_DIM,
+                    scale,
+                    rows,
+                );
+            });
     };
     if workers > 1 {
         keys.par_chunks_exact_mut(head_stride)
             .zip(values.par_chunks_exact_mut(head_stride))
+            .zip(head_out.par_chunks_exact_mut(head_stride))
             .enumerate()
-            .for_each(pack_head);
+            .for_each(|(h, ((k, v), out))| attend(h, k, v, out));
     } else {
         keys.chunks_exact_mut(head_stride)
             .zip(values.chunks_exact_mut(head_stride))
+            .zip(head_out.chunks_exact_mut(head_stride))
             .enumerate()
-            .for_each(pack_head);
-    }
-
-    // Run attention grouped by head so keys_head & values_head stay L1/L2-hot across all tokens.
-    if workers > 1 {
-        let splits_per_head = if workers > HEADS && tokens >= 64 {
-            workers.div_ceil(HEADS).min(4)
-        } else {
-            1
-        };
-        let chunk_t = tokens.div_ceil(splits_per_head).div_ceil(4) * 4;
-        head_out
-            .par_chunks_exact_mut(head_stride)
-            .enumerate()
-            .for_each(|(h, h_out)| {
-                let k_head = &keys[h * head_stride..(h + 1) * head_stride];
-                let v_head = &values[h * head_stride..(h + 1) * head_stride];
-                if splits_per_head == 1 {
-                    kernels
-                        .attend_head_range(qkv, k_head, v_head, tokens, h, 0, tokens, scale, h_out);
-                } else {
-                    h_out
-                        .par_chunks_mut(chunk_t * HEAD_DIM)
-                        .enumerate()
-                        .for_each(|(bi, sub)| {
-                            let t_start = bi * chunk_t;
-                            let t_end = (t_start + chunk_t).min(tokens);
-                            kernels.attend_head_range(
-                                qkv, k_head, v_head, tokens, h, t_start, t_end, scale, sub,
-                            );
-                        });
-                }
-            });
-    } else {
-        for (h, h_out) in head_out.chunks_exact_mut(head_stride).enumerate() {
-            let k_head = &keys[h * head_stride..(h + 1) * head_stride];
-            let v_head = &values[h * head_stride..(h + 1) * head_stride];
-            kernels.attend_head_range(qkv, k_head, v_head, tokens, h, 0, tokens, scale, h_out);
-        }
+            .for_each(|(h, ((k, v), out))| attend(h, k, v, out));
     }
 
     // Scatter [HEADS, tokens, HEAD_DIM] -> [tokens, HIDDEN].
